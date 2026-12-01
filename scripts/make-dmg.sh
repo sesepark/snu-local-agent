@@ -37,9 +37,9 @@ DMG="$PROJECT_DIR/dist/SeoulLocalAgent.dmg"
 3. 브리핑의 기본값은 로컬 Ollama입니다.
    brew install ollama && ollama serve
 
-   메모리가 작은 Mac이라면 설정 › 브리핑 › 판단 위치에서
-   OpenAI 호환 API를 선택할 수 있습니다. API 이용권은
-   ChatGPT Edu 계정과 별개일 수 있습니다.
+   메모리가 32GB보다 작은 Mac이라면 설정 › 브리핑 › 브리핑 모델의
+   `국산 모델로 바꾸기`에서 작은 모델(예: exaone3.5:7.8b)을 고른 뒤
+   ollama pull exaone3.5:7.8b 로 받으세요.
 
 4. 전사·누끼·소리 다듬기·정밀 문서 인식은 파이썬 환경이 필요합니다.
    쓰고 싶은 것만 준비하면 되고, 앱 안에 설치 스크립트가 들어 있습니다.
@@ -49,6 +49,8 @@ DMG="$PROJECT_DIR/dist/SeoulLocalAgent.dmg"
    /Applications/SeoulLocalAgent.app/Contents/Resources/scripts/setup-matting-env.sh
    /Applications/SeoulLocalAgent.app/Contents/Resources/scripts/setup-media-env.sh
    /Applications/SeoulLocalAgent.app/Contents/Resources/scripts/setup-docparse-env.sh
+   brew install ffmpeg                  # 전사, 영상 압축·변환
+   brew install --cask libreoffice      # DOCX·PPTX·XLSX 변환
 
    하나도 실행하지 않아도 문서 인식(빠름) · 스캔 보정 · PDF 편집 ·
    용량 줄이기 · 형식 변환은 그대로 됩니다.
