@@ -27,6 +27,7 @@ done
 # 체크아웃이 없고, 전사·누끼·미디어·문서 인식은 이 파일들 없이는 돌지 않는다.
 /bin/mkdir -p "$APP_DIR/Contents/Resources/scripts"
 /bin/cp "$PROJECT_DIR/scripts/"*_runner.py "$APP_DIR/Contents/Resources/scripts/"
+/bin/cp "$PROJECT_DIR/scripts/convert-qwen3-asr-8bit.py" "$APP_DIR/Contents/Resources/scripts/"
 /bin/cp "$PROJECT_DIR/scripts/setup-"*.sh "$APP_DIR/Contents/Resources/scripts/"
 /bin/chmod +x "$APP_DIR/Contents/Resources/scripts/"*.sh
 /bin/cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
@@ -42,6 +43,7 @@ done
   <key>NSCalendarsFullAccessUsageDescription</key><string>인박스 정리에 앞으로의 일정을 포함하고, 브리핑 보관함에서 고른 항목만 '서울대 로컬 에이전트' 전용 캘린더에 넣기 위해 캘린더에 접근합니다.</string>
   <key>NSRemindersFullAccessUsageDescription</key><string>브리핑 보관함에서 고른 항목을 '서울대 로컬 에이전트' 전용 목록에 미리 알림으로 넣기 위해 접근합니다.</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>PPTX를 PowerPoint에서 PDF로 내보내 원본의 줄 간격과 텍스트 상자 배치를 보존하기 위해 PowerPoint를 제어합니다.</string>
   <!-- The print server sits on the home LAN and is reached over SSH, so macOS
        asks for local-network access the first time. Without this string the
        prompt cannot say what the app wants it for. -->
@@ -50,9 +52,17 @@ done
     <key>NSAllowsLocalNetworking</key><true/>
   </dict>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
-  <key>CFBundleShortVersionString</key><string>1.2</string>
-  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>1.3.0</string>
+  <key>CFBundleVersion</key><string>4</string>
 </dict></plist>
 PLIST
+# 설정 창 아래에 적히는 빌드 표시. 어느 커밋에서 만든 것인지 받은 사람도 알 수 있다.
+BUILD_REVISION=$(/usr/bin/git -C "$PROJECT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)
+if [[ -n "$(/usr/bin/git -C "$PROJECT_DIR" status --porcelain -- Sources scripts 2>/dev/null)" ]]; then
+  BUILD_REVISION="$BUILD_REVISION-working"
+fi
+/usr/bin/plutil -insert BuildRevision -string "$BUILD_REVISION" "$APP_DIR/Contents/Info.plist"
+/usr/bin/plutil -insert BuildTimestamp -string "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$APP_DIR/Contents/Info.plist"
+/usr/bin/plutil -lint "$APP_DIR/Contents/Info.plist" >/dev/null
 /usr/bin/codesign --force --sign - "$APP_DIR"
 echo "Created: $APP_DIR"

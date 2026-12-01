@@ -27,7 +27,11 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 uv venv --python 3.12 "$VENV"
-uv pip install --python "$VENV/bin/python" -U "mineru[all]"
+# MinerU 4.0 (2026-09) replaced the `-p … -b hybrid-engine` CLI and the backend
+# names this app calls (DocumentParsing.swift) with `mineru parse` and effort
+# tiers. Stay on the 3.x line the app was built and measured against; moving to 4
+# is a migration of the Swift caller, not a version bump.
+uv pip install --python "$VENV/bin/python" -U "mineru[all]>=3.4.5,<4"
 
 # Fetch the weights now rather than on the first document, so the first use in
 # the app is fast and a download failure surfaces here instead of in the UI.

@@ -49,13 +49,25 @@ echo "H2Orestart $VERSION을 내려받습니다."
 curl -fL --retry 3 -o "$OXT" \
   "https://github.com/ebandal/H2Orestart/releases/download/v$VERSION/H2Orestart.oxt"
 
+# The app converts with a LibreOffice profile of its own
+# (`FileConverter.officeProfileURL`), not your personal one, so a LibreOffice
+# window you have open never swallows a conversion. An extension installed
+# into your personal profile is invisible to it — the filter has to go into
+# the app's profile. Keep this path in step with the Swift side.
+PROFILE_DIR="$HOME/Library/Application Support/SeoulLocalAgent/LibreOffice/profile"
+mkdir -p "$PROFILE_DIR"
+chmod 700 "$PROFILE_DIR"
+# LibreOffice wants a URL here; the only character in this path that needs
+# escaping is the space in "Application Support".
+PROFILE_URL="file://${PROFILE_DIR// /%20}"
+
 # Reinstalling over an older copy is what `unopkg add -f` is for; without the
 # flag it refuses when a version is already there.
-"$UNOPKG" add -f "$OXT"
+"$UNOPKG" add -f "-env:UserInstallation=$PROFILE_URL" "$OXT"
 
 echo
 echo "끝났습니다. 확인:"
-"$UNOPKG" list | grep -i -A 2 h2orestart || true
+"$UNOPKG" list "-env:UserInstallation=$PROFILE_URL" | grep -i -A 2 h2orestart || true
 echo
 echo "이제 앱의 형식 변환·인쇄가 HWP와 HWPX를 원본 서식 그대로 PDF로 만듭니다."
-echo "설치를 되돌리려면: $UNOPKG remove H2Orestart.oxt"
+echo "설치를 되돌리려면: \"$UNOPKG\" remove \"-env:UserInstallation=$PROFILE_URL\" H2Orestart.oxt"

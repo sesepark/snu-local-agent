@@ -28,6 +28,13 @@ VIRTUAL_ENV="$VENV" uv pip install --python "$VENV/bin/python" -U \
   "mlx-qwen3-asr>=0.3.5" \
   "pyannote.audio>=4.0"
 
+# 앱의 기본 전사 모델(1.7B)과 받아쓰기 모델(0.6B)은 이 Mac에서 8-bit로 바꿔 둔 것을 쓴다.
+# 내려받는 것이 아니라 여기서 만드는 것이라, 이 단계를 건너뛰면 첫 전사가 "모델이 아직
+# 준비되지 않았습니다"로 멈춘다. 원본 모델을 한 번 내려받으므로 몇 분 걸린다.
+for size in 0.6B 1.7B; do
+  "$VENV/bin/python" "${0:A:h}/convert-qwen3-asr-8bit.py" "$size"
+done
+
 print ""
 print "전사 환경 준비됨: $VENV"
 print ""
