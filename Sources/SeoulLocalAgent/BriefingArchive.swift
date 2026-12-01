@@ -127,23 +127,25 @@ struct BriefingArchiveStore: Sendable {
     var debugPath: String { url.path }
 
     func load() -> BriefingArchiveState {
-        guard let data = try? Data(contentsOf: url),
-              let state = try? JSONDecoder().decode(BriefingArchiveState.self, from: data) else { return BriefingArchiveState() }
-        return state
+        loadResult.value(or: BriefingArchiveState())
     }
 
+    var loadResult: LocalFileStorage.LoadResult<BriefingArchiveState> { LocalFileStorage.loadJSON(BriefingArchiveState.self, from: url) }
+
     func save(_ state: BriefingArchiveState) throws {
+        try LocalFileStorage.validateExisting(BriefingArchiveState.self, at: url)
         var stored = state
         stored.marks = BriefingArchiveState.pruned(state.marks)
-        try LocalFileStorage.write(try JSONEncoder().encode(stored), to: url)
+        try LocalFileStorage.writeJSON(stored, to: url)
     }
 
     /// 표를 건드리지 않고 거절 목록만 고친다. 보관함 모델이 표의 사본을 들고 있으므로,
     /// 통째로 덮어쓰면 그 사이에 눌린 체크 하나가 사라질 수 있다.
     func dismissSuggestion(_ id: String) throws {
+        try LocalFileStorage.validateExisting(BriefingArchiveState.self, at: url)
         var state = load()
         state.dismissedRuleSuggestions.insert(id)
-        try LocalFileStorage.write(try JSONEncoder().encode(state), to: url)
+        try LocalFileStorage.writeJSON(state, to: url)
     }
 }
 
@@ -359,6 +361,7 @@ final class BriefingArchiveModel: ObservableObject {
         /// headed 오늘 that silently includes a deadline from two weeks ago reads
         /// as a bug rather than as a warning.
         func isOverdue(now: Date = Date()) -> Bool {
+            if (CalendarEntryPolicy.isAppointment(item) && mark.categoryOverride != .action) || (item.sourceItem.stableID ?? item.id).hasPrefix("etl:event:") { return false }
             guard let expiry = BriefPresentation.deadlineExpiry(item.deadline) else { return false }
             return expiry <= now
         }
@@ -379,12 +382,14 @@ final class BriefingArchiveModel: ObservableObject {
             /// eTL 과목 달력에 걸린 수업 일정 — 특강, 보강, 시험. 마감이 아니라 그 시각에
             /// 가 있어야 하는 것이라 지났다고 재촉할 일도 아니다.
             case classEvent
+            case appointment
 
             var title: String {
                 switch self {
                 case .deadline: "마감"
                 case .scheduled: "일정"
                 case .classEvent: "수업"
+                case .appointment: "일정"
                 }
             }
 
@@ -393,6 +398,7 @@ final class BriefingArchiveModel: ObservableObject {
                 case .deadline: "flag.checkered"
                 case .scheduled: "calendar.badge.checkmark"
                 case .classEvent: "graduationcap"
+                case .appointment: "calendar"
                 }
             }
         }
@@ -424,7 +430,7 @@ final class BriefingArchiveModel: ObservableObject {
         /// 세우면, 매일 같은 것을 다시 내리라고 조르는 화면이 된다. 이월과 보관함이
         /// 따르는 것과 같은 순서다.
         func nags(now: Date = Date()) -> Bool {
-            entry.bucket != .other && isLate(now: now)
+            kind == .deadline && entry.bucket != .other && isLate(now: now)
         }
 
         var timeText: String? {
@@ -500,20 +506,80 @@ final class BriefingArchiveModel: ObservableObject {
 
     // MARK: - 읽기
 
-    func reload() {
-        revision &+= 1
+    /// Everything `reload` reads from disk. `state.json` is decoded once here —
+    /// it used to be decoded twice per reload (once to check it, once to read it),
+    /// on the main thread, every time 개요 or 일정 달력 appeared.
+    struct DiskSnapshot: Sendable {
+        var preferences: BriefingPreferences?
+        var issue: String?
+        var state = PersistentState()
+        var archived = BriefingArchiveState()
+        var etl = ETLDeadlineSnapshot()
+        /// What 개요 says about the last run, from the same decode.
+        var health = BriefingHealth()
+    }
+
+    nonisolated static func readDisk(stateStore: StateStore, archiveStore: BriefingArchiveStore,
+                                     etlSnapshotURL: URL, readsPreferences: Bool) -> DiskSnapshot {
+        var snapshot = DiskSnapshot()
         // Re-read on every refresh so editing 분류 기준 in 설정 re-files what is
         // already on screen, without another run of the model.
-        if injectedPreferences == nil { preferences = BriefingPreferencesStore().load() }
-        let state = stateStore.load()
-        days = state.dailyBriefings.values.sorted { sortKey($0) > sortKey($1) }
-        let archived = archiveStore.load()
-        marks = archived.marks
-        dismissedSuggestions = archived.dismissedRuleSuggestions
+        if readsPreferences { snapshot.preferences = BriefingPreferencesStore().load() }
+        let stateResult = stateStore.loadResult
+        snapshot.health = BriefingHealth(stateResult)
+        let archiveResult = archiveStore.loadResult
+        if let issue = stateResult.issue ?? archiveResult.issue {
+            snapshot.issue = issue
+            return snapshot
+        }
+        snapshot.state = stateResult.value(or: PersistentState())
+        snapshot.archived = archiveResult.value(or: BriefingArchiveState())
+        snapshot.etl = ETLDeadlineSnapshot.load(url: etlSnapshotURL)
+        return snapshot
+    }
+
+    func reload() {
+        apply(Self.readDisk(stateStore: stateStore, archiveStore: archiveStore,
+                            etlSnapshotURL: etlSnapshotURL, readsPreferences: injectedPreferences == nil))
+    }
+
+    /// `reload` with the reading done off the main thread, for screens that refresh
+    /// whenever they appear. Returns the run's health from the same decode.
+    ///
+    /// Returns `nil` when the snapshot went stale while it was being read — a
+    /// checkbox ticked, a run finished, a 다시 분석 saved in the meantime. Applying
+    /// it then would put the older marks back on screen, and the next `persist()`
+    /// would write them over the tick that had just been saved.
+    @discardableResult
+    func reloadInBackground() async -> BriefingHealth? {
+        let stateStore = self.stateStore, archiveStore = self.archiveStore, etlSnapshotURL = self.etlSnapshotURL
+        let readsPreferences = injectedPreferences == nil
+        let generation = diskGeneration
+        let snapshot = await Task.detached(priority: .userInitiated) {
+            Self.readDisk(stateStore: stateStore, archiveStore: archiveStore,
+                          etlSnapshotURL: etlSnapshotURL, readsPreferences: readsPreferences)
+        }.value
+        guard generation == diskGeneration else { return nil }
+        apply(snapshot)
+        return snapshot.health
+    }
+
+    /// Bumped whenever this model writes the files it reads, or applies a fresh
+    /// read of them, so a background read that started earlier can tell it lost.
+    private var diskGeneration = 0
+
+    private func apply(_ snapshot: DiskSnapshot) {
+        diskGeneration &+= 1
+        revision &+= 1
+        if let preferences = snapshot.preferences { self.preferences = preferences }
+        if let issue = snapshot.issue { error = issue; return }
+        days = snapshot.state.dailyBriefings.values.sorted { sortKey($0) > sortKey($1) }
+        marks = snapshot.archived.marks
+        dismissedSuggestions = snapshot.archived.dismissedRuleSuggestions
         if days.first(where: { $0.dateKey == selectedDateKey }) == nil {
             selectedDateKey = days.first?.dateKey ?? ""
         }
-        etlDeadlines = ETLDeadlineSnapshot.load(url: etlSnapshotURL)
+        etlDeadlines = snapshot.etl
         reconcileETLSubmissions()
         dropOrphanedMarks()
     }
@@ -844,6 +910,9 @@ final class BriefingArchiveModel: ObservableObject {
                 // to 기타 has stopped being something 개요 should chase them about.
                 guard (mark.categoryOverride ?? item.category) == .action, !mark.isDone,
                       let parsed = KoreanDeadline.parse(item.deadline, now: now), parsed.date < endOfDay else { continue }
+                // Appointments pass with time; they are not unfinished tasks.
+                if CalendarEntryPolicy.isAppointment(item), mark.categoryOverride != .action, parsed.date < startOfDay { continue }
+                if item.sourceItem.source == SourceName.etl, (item.sourceItem.stableID ?? item.id).hasPrefix("etl:event:"), parsed.date < startOfDay { continue }
                 let entry = Entry(item: item, dateKey: day.dateKey, mark: mark)
                 if entry.isOverdue(now: now) && parsed.date < startOfDay { late.append(entry) } else { due.append(entry) }
             }
@@ -989,7 +1058,7 @@ final class BriefingArchiveModel: ObservableObject {
                     continue
                 }
                 if let parsed = KoreanDeadline.parse(item.deadline, now: now) {
-                    deadlines.append(DatedEntry(entry: entry, kind: .deadline, date: parsed.date, includesTime: parsed.includesTime))
+                    deadlines.append(DatedEntry(entry: entry, kind: CalendarEntryPolicy.isAppointment(item) && mark.categoryOverride != .action ? .appointment : .deadline, date: parsed.date, includesTime: parsed.includesTime))
                 }
             }
         }
@@ -1111,7 +1180,10 @@ final class BriefingArchiveModel: ObservableObject {
             }
             replacement.contentFingerprint = entry.item.contentFingerprint
             replacement.bodyExcerpt = entry.item.bodyExcerpt
-            try store(replacement, on: entry.dateKey)
+            // Reading and rewriting `state.json` is several megabytes; not on the main thread.
+            let stateStore = self.stateStore, item = replacement, dateKey = entry.dateKey
+            diskGeneration &+= 1
+            try await Task.detached(priority: .userInitiated) { try Self.store(item, on: dateKey, in: stateStore) }.value
             reload()
             status = "다시 분석했습니다."
         } catch {
@@ -1121,7 +1193,7 @@ final class BriefingArchiveModel: ObservableObject {
 
     /// Writes one re-analysed item back into the day it belongs to. Everything
     /// else in the checkpoint is left exactly as it was.
-    private func store(_ item: ClassifiedItem, on dateKey: String) throws {
+    nonisolated private static func store(_ item: ClassifiedItem, on dateKey: String, in stateStore: StateStore) throws {
         var state = stateStore.load()
         guard var day = state.dailyBriefings[dateKey],
               let index = day.items.firstIndex(where: { $0.trackingID == item.trackingID }) else { return }
@@ -1155,6 +1227,7 @@ final class BriefingArchiveModel: ObservableObject {
     }
 
     private func persist() {
+        diskGeneration &+= 1
         do {
             try archiveStore.save(BriefingArchiveState(marks: marks, dismissedRuleSuggestions: dismissedSuggestions))
         } catch {

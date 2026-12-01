@@ -7,8 +7,7 @@ import UniformTypeIdentifiers
 /// 집 서버 CUPS에 등록된 프린터 하나.
 ///
 /// 이 앱은 프린터를 직접 알지 못한다. USB로 서버에 붙어 있는 것은 서버가 쥐고 있고, 여기
-/// 있는 값은 전부 `lpstat`이 방금 말해 준 것을 옮겨 적은 것이다. 같은
-/// 규칙이다 — 앱이 낙관적으로 먼저 상태를 그리면, 그 낙관이 틀렸을 때 화면이 종이를 물고
+/// 있는 값은 전부 `lpstat`이 방금 말해 준 것을 옮겨 적은 것이다. 앱이 낙관적으로 먼저 상태를 그리면, 그 낙관이 틀렸을 때 화면이 종이를 물고
 /// 멈춰 있는 기계에 대해 거짓말을 한다.
 struct RemotePrinter: Identifiable, Equatable, Sendable {
     enum State: Equatable, Sendable {
@@ -43,6 +42,8 @@ struct RemotePrinter: Identifiable, Equatable, Sendable {
     /// 이것이 화면에 없으면 사람은 **프린터 앞까지 걸어가서야** 종이가 없다는 것을 안다.
     /// 집 밖에서는 걸어갈 수도 없다.
     var reasons: [String] = []
+    var markerNames: [String] = []
+    var markerLevels: [Int] = []
     var isDefault = false
 
     var id: String { name }
@@ -107,7 +108,7 @@ struct PrinterTrouble: Identifiable, Equatable, Sendable {
         "input-tray-missing": "트레이가 빠져 있습니다",
         "output-area-almost-full": "출력함이 거의 찼습니다",
         "output-area-full": "출력함이 가득 찼습니다",
-        "toner-empty": "토너가 비었습니다",
+        "toner-empty": "토너 교체가 필요합니다",
         "toner-low": "토너가 얼마 남지 않았습니다",
         "marker-supply-empty": "토너가 비었습니다",
         "marker-supply-low": "토너가 얼마 남지 않았습니다",
@@ -314,6 +315,7 @@ enum CUPSOutput {
         var colorModesSupported: [String] = []
         var mediaReady: [String] = []
         var stateReasons: [String] = []
+        var stateMessage = ""
         /// 토너 이름과 남은 비율. 이 프린터는 내주지 않지만, 내주는 프린터를 붙였을 때
         /// 화면이 그것을 말할 수 있어야 한다.
         var markerNames: [String] = []
@@ -335,6 +337,7 @@ enum CUPSOutput {
             case "sides-supported": facts.sidesSupported = values
             case "print-color-mode-supported": facts.colorModesSupported = values
             case "media-ready": facts.mediaReady = values
+            case "printer-state-message": facts.stateMessage = String(line[equals.upperBound...])
             case "printer-state-reasons": facts.stateReasons = values.filter { $0 != "none" }
             case "marker-names": facts.markerNames = values
             case "marker-levels": facts.markerLevels = values.compactMap(Int.init)
@@ -379,6 +382,7 @@ enum CUPSOutput {
 struct PrintOptions: Equatable, Sendable, Codable {
     enum Sides: String, CaseIterable, Identifiable, Sendable, Codable {
         case oneSided = "one-sided"
+        case manualDuplex = "manual-duplex"
         case twoSidedLongEdge = "two-sided-long-edge"
         case twoSidedShortEdge = "two-sided-short-edge"
 
@@ -387,6 +391,7 @@ struct PrintOptions: Equatable, Sendable, Codable {
         var title: String {
             switch self {
             case .oneSided: "단면"
+            case .manualDuplex: "수동 양면 (앞면 → 재급지 → 뒷면)"
             case .twoSidedLongEdge: "양면 (긴 쪽으로 넘김)"
             case .twoSidedShortEdge: "양면 (짧은 쪽으로 넘김)"
             }
@@ -431,6 +436,26 @@ struct PrintOptions: Equatable, Sendable, Codable {
     /// 찍을 수 있는 유일한 길이다.
     var grayscale = false
     var fitToPage = true
+    /// Detected papers omit whole back-matter pages; other documents use reference filtering.
+    var excludeReferences = true
+
+    // Old saved options predate the opt-out checkbox; migrate them with it enabled.
+    enum CodingKeys: String, CodingKey {
+        case copies, pageRange, paper, rotation, sides, numberUp, grayscale, fitToPage, excludeReferences
+    }
+    init() {}
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        copies = try values.decodeIfPresent(Int.self, forKey: .copies) ?? 1
+        pageRange = try values.decodeIfPresent(String.self, forKey: .pageRange) ?? ""
+        paper = try values.decodeIfPresent(String.self, forKey: .paper) ?? "A4"
+        rotation = try values.decodeIfPresent(Rotation.self, forKey: .rotation) ?? .none
+        sides = try values.decodeIfPresent(Sides.self, forKey: .sides) ?? .oneSided
+        numberUp = try values.decodeIfPresent(Int.self, forKey: .numberUp) ?? 1
+        grayscale = try values.decodeIfPresent(Bool.self, forKey: .grayscale) ?? false
+        fitToPage = try values.decodeIfPresent(Bool.self, forKey: .fitToPage) ?? true
+        excludeReferences = try values.decodeIfPresent(Bool.self, forKey: .excludeReferences) ?? true
+    }
 
     /// 사람이 적은 쪽 범위가 CUPS가 받아들이는 꼴인가.
     static func isValidRange(_ text: String) -> Bool {
@@ -474,9 +499,10 @@ struct PrintOptions: Equatable, Sendable, Codable {
     }
 
     /// 미리보기가 다시 만들어져야 하는 변화만 모은 표. 매수는 여기 없다 — 열 부를 찍어도
-    /// 종이 한 장의 모습은 같다.
+    /// 종이 한 장의 모습은 같다. 흑백도 없다 — 서버로 갈 파일은 흑백이든 컬러든 같고,
+    /// 흑백은 CUPS 옵션과 화면에 그리는 방식만 바꾼다. 바뀌면 그림만 다시 그린다.
     var previewSignature: String {
-        "\(paper)|\(numberUp)|\(pageRange.trimmingCharacters(in: .whitespaces))|\(grayscale)|\(rotation.rawValue)"
+        "\(paper)|\(numberUp)|\(pageRange.trimmingCharacters(in: .whitespaces))|\(rotation.rawValue)|refs=\(excludeReferences)|paper-filter=2"
     }
 
     func lpArguments(printer: String, title: String, monochrome: Bool, composedLocally: Bool) -> [String] {
@@ -485,7 +511,7 @@ struct PrintOptions: Equatable, Sendable, Codable {
         arguments += ["-n", String(max(1, copies))]
         arguments += ["-t", title]
         arguments += ["-o", "media=\(paper)"]
-        arguments += ["-o", "sides=\(sides.rawValue)"]
+        arguments += ["-o", "sides=\(sides == .manualDuplex ? Sides.oneSided.rawValue : sides.rawValue)"]
         if monochrome { arguments += ["-o", "print-color-mode=monochrome"] }
         // 이 둘은 이 Mac에서 이미 적용했으면 보내지 않는다. 미리보기가 보여 준 것과
         // 종이에 나오는 것이 같아야 하고, 그 둘이 같은 유일한 방법은 **같은 파일**이다.
@@ -525,8 +551,7 @@ enum PrintError: LocalizedError, Equatable {
 
 /// 마지막으로 실제로 열린 주소를 앱이 도는 동안만 기억한다.
 ///
-/// 이 길은 SSH 포워딩을 쓰지 않는다(터널이 필요 없고,
-/// 명령 하나를 돌리고 끝난다) 기억도 따로 둔다. 집과 밖을 오갈 때 매번 닿지 않는 주소의
+/// 집과 밖을 오갈 때 매번 닿지 않는 주소의
 /// 시간 초과를 먼저 기다릴 이유가 없다는 것이 이 기억의 전부다.
 private final class PrinterHostMemory: @unchecked Sendable {
     static let shared = PrinterHostMemory()
@@ -557,7 +582,7 @@ private final class PrinterHostMemory: @unchecked Sendable {
 /// ## 집에서도 밖에서도
 ///
 /// 이 맥은 집에도 있고 밖에도 있다. 그래서 주소를 두 개 두고
-/// (`host` = 집 LAN, `alternateHost` = Tailscale) 먼저 열리는 쪽을 쓴다. 주소를 하나로
+/// (`host` = 집 LAN, `alternateHost` = Tailscale 같은 사설망) 먼저 열리는 쪽을 쓴다. 주소를 하나로
 /// 합치자는 이야기는 하지 않는다 — tailnet 주소만 남기면 Tailscale이 꺼진 날 집에서도
 /// 못 닿고, LAN 주소만 남기면 밖에서 아무것도 못 한다. 두 길은 서로의 대비책이다.
 ///
@@ -614,12 +639,23 @@ struct PrinterLink: Sendable {
         _ command: String,
         sending file: URL? = nil,
         timeout: Double = 20,
+        mutating: Bool = false,
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> Reply {
         let server = server.sanitised()
         guard server.isConfigured else { throw PrintError.notConfigured }
         try key.ensureExists()
 
+        if mutating || file != nil {
+            return try await RemoteHostFallback.performOnce(hosts, probe: { host in
+                _ = try await execute("true", host: host, server: server, file: nil, timeout: 10, progress: nil)
+            }, perform: { host in
+                let output = try await execute(command, host: host, server: server, file: file,
+                                               timeout: timeout, progress: progress)
+                PrinterHostMemory.shared.remember(host)
+                return Reply(output: output, host: host)
+            })
+        }
         var failures: [(host: String, reason: String)] = []
         for host in hosts {
             do {
@@ -675,8 +711,8 @@ struct PrinterLink: Sendable {
         }
         // 파이프는 자식이 도는 동안 비워 줘야 한다. 끝난 뒤에 읽으면 출력이 버퍼보다 클 때
         // 서로를 기다리며 멈춘다.
-        let outputReader = Task.detached { output.fileHandleForReading.readDataToEndOfFile() }
-        let errorReader = Task.detached { errors.fileHandleForReading.readDataToEndOfFile() }
+        let outputReader = Task { await ProcessPipeReader.readToEnd(output.fileHandleForReading) }
+        let errorReader = Task { await ProcessPipeReader.readToEnd(errors.fileHandleForReading) }
 
         let deadline = Date().addingTimeInterval(timeout)
         var timedOut = false
@@ -767,9 +803,10 @@ enum PrintCommand {
             "printf '@@ALERTS@@\\n'; [ -n \"$P\" ] && lpstat -l -p \"$P\" 2>&1 | sed -n 's/^[[:space:]]*Alerts: //p'",
             "printf '@@OPTIONS@@\\n'; lpoptions ${P:+-p \"$P\"} -l 2>&1",
             "printf '@@QUEUE@@\\n'; lpstat -o 2>&1",
+            "printf '@@JOBS@@\\n'; if [ -n \"$P\" ]; then printf '%s\\n' \(quote(PrintJobStatus.request)) | ipptool -T 8 -X \"ipp://localhost/printers/$P\" /dev/stdin 2>/dev/null; fi; printf '@@JOBS_END@@\\n'",
             // PPD가 말하지 않는 것을 CUPS에게 직접 묻는다: 양면이 되는지, 흑백이 되는지,
             // 트레이에 무엇이 들어 있는지.
-            "printf '@@IPP@@\\n'; [ -n \"$P\" ] && ipptool -tv \"ipp://localhost/printers/$P\" /usr/share/cups/ipptool/get-printer-attributes.test 2>/dev/null | grep -E 'print-color-mode-supported|sides-supported|printer-state-reasons|media-ready \\(|marker-names|marker-levels' || true",
+            "printf '@@IPP@@\\n'; [ -n \"$P\" ] && ipptool -tv \"ipp://localhost/printers/$P\" /usr/share/cups/ipptool/get-printer-attributes.test 2>/dev/null | grep -E 'print-color-mode-supported|sides-supported|printer-state-reasons|printer-state-message|media-ready \\(|marker-names|marker-levels' || true",
         ].joined(separator: "; ")
     }
 
@@ -799,13 +836,39 @@ enum PrintCommand {
     static func cancel(_ job: String) -> String { "cancel \(quote(job))" }
 
     /// 제목은 서버 큐와 작업 목록에 그대로 보인다. 줄바꿈과 따옴표만 걷어 내고 길이를 자른다.
-    static func title(for name: String) -> String {
+    static func title(for name: String, token: UUID? = nil) -> String {
         let cleaned = name
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")
             .trimmingCharacters(in: .whitespaces)
         let prefix = String(cleaned.prefix(80))
-        return prefix.isEmpty ? "SeoulLocalAgent" : prefix
+        let title = prefix.isEmpty ? "SeoulLocalAgent" : prefix
+        return title + (token.map { " [SLA:\($0.uuidString)]" } ?? "")
+    }
+
+    static func owns(_ job: PrintJobStatus, tokens: Set<UUID>) -> Bool {
+        tokens.contains { job.title.hasSuffix(" [SLA:\($0.uuidString)]") }
+    }
+
+    static func displayTitle(_ title: String) -> String {
+        title.replacingOccurrences(of: #" \[SLA:[0-9A-Fa-f-]{36}\]$"#, with: "", options: .regularExpression)
+    }
+}
+
+/// Injectable boundary for state-machine tests; production always uses PrinterLink.
+struct PrintTransport: Sendable {
+    struct Request: Sendable {
+        let command: String
+        let file: URL?
+    }
+    typealias Override = @Sendable (Request) async throws -> PrinterLink.Reply
+    let printer: PrinterLink
+    var override: Override?
+
+    func run(_ command: String, sending file: URL? = nil, timeout: Double = 20,
+             mutating: Bool = false, progress: (@Sendable (Double) -> Void)? = nil) async throws -> PrinterLink.Reply {
+        if let override { return try await override(Request(command: command, file: file)) }
+        return try await printer.run(command, sending: file, timeout: timeout, mutating: mutating, progress: progress)
     }
 }
 
@@ -813,7 +876,7 @@ enum PrintCommand {
 
 /// `--printer-check`. 창을 열지 않고 프린터까지 가는 길을 확인한다.
 ///
-/// `--connection-check`와 같은 자리의 도구다. 그런데 이쪽은 **주소를 하나씩 따로** 두드린다.
+/// `--etl-check`와 같은 자리의 도구다. 그런데 이쪽은 **주소를 하나씩 따로** 두드린다.
 /// 이 맥은 집에도 있고 밖에도 있으므로, "닿았다"는 한 줄로는 집 주소가 살아 있는지 밖에서
 /// 쓸 주소가 살아 있는지 알 수 없다. 실제로 필요한 답은 그 두 줄이다.
 enum PrintConnectionCheck {
@@ -856,7 +919,7 @@ enum PrintConnectionCheck {
             }
         }
         guard let working = reachable.first else {
-            print("❌ 어느 주소로도 닿지 못했습니다. 집 안이라면 서버가 켜져 있는지, 밖이라면 Tailscale이 양쪽에서 도는지 보세요.")
+            print("❌ 어느 주소로도 닿지 못했습니다. 집 안이라면 서버가 켜져 있는지, 밖이라면 사설망(Tailscale 등)이 양쪽에서 도는지 보세요.")
             return false
         }
         if reachable.count < server.candidateHosts.count {
@@ -883,9 +946,11 @@ enum PrintConnectionCheck {
                 print("• 물릴 수 있는 용지 \(capabilities.readyPaperNames.joined(separator: ", ")) (트레이에 실제로 들어 있는지는 알려 주지 않습니다)")
             }
             print("• 양면 \(capabilities.supportsDuplex ? "가능" : "장치 없음") · 흑백 \(capabilities.supportsMonochrome ? "가능" : "불가")")
-            let troubles = CUPSOutput.alerts(section("ALERTS")).compactMap(PrinterTrouble.init(keyword:))
+            let troubles = Array(Set(CUPSOutput.alerts(section("ALERTS")) + facts.stateReasons)).sorted().compactMap(PrinterTrouble.init(keyword:))
+            if facts.markerLevels.isEmpty { print("• 토너 상태 확인 불가: 서버가 소모품 정보를 제공하지 않습니다") }
+            if !facts.stateMessage.isEmpty { print("• 상태 메시지: \(facts.stateMessage)") }
             if troubles.isEmpty {
-                print("• 프린터가 알리는 문제 없음")
+                print("• 서버가 보고한 경고 없음 (프린터 본체의 정상 상태를 보장하지 않습니다)")
             } else {
                 troubles.forEach { print("\($0.severity == .error ? "❌" : "⚠️ ") \($0.text)") }
             }

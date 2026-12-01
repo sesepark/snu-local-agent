@@ -41,7 +41,7 @@ final class MediaDaemon: @unchecked Sendable {
             && FileManager.default.fileExists(atPath: runnerScript)
     }
 
-    static let setupHint = "이 기능의 Python 환경을 찾지 못했습니다. 터미널에서 `scripts/setup-media-env.sh`를 실행해 주세요."
+    static let setupHint = "이 기능의 Python 환경을 찾지 못했습니다. 터미널에서 `\(ProjectRoot.setupCommand("setup-media-env.sh"))`를 실행해 주세요."
 
     private struct Waiter {
         let continuation: CheckedContinuation<Reply, Error>
@@ -54,6 +54,7 @@ final class MediaDaemon: @unchecked Sendable {
     private var process: Process?
     private var standardInput: FileHandle?
     private var waiters: [Int: Waiter] = [:]
+    private var permits: [Int: LocalModelPermit] = [:]
     /// Requests cancelled before their continuation was registered; without this
     /// a cancel that lands first would be silently ignored.
     private var cancelled: Set<Int> = []
@@ -75,6 +76,7 @@ final class MediaDaemon: @unchecked Sendable {
         progress: @escaping @Sendable (String, Double?) -> Void
     ) async throws -> Reply {
         guard Self.isInstalled else { throw AgentError.processFailed(Self.setupHint) }
+        let permit = LocalModelPermit(try await LocalModelCoordinator.shared.acquire("미디어 AI"))
         let identifier = reserveIdentifier()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -101,6 +103,7 @@ final class MediaDaemon: @unchecked Sendable {
                     continuation.resume(throwing: error)
                     return
                 }
+                permits[identifier] = permit
                 waiters[identifier] = Waiter(continuation: continuation, progress: progress)
                 let handle = standardInput
                 lock.unlock()
@@ -224,6 +227,7 @@ final class MediaDaemon: @unchecked Sendable {
         self.standardInput = nil
         let pending = waiters
         waiters.removeAll()
+        permits.removeAll()
         cancelled.removeAll()
         lock.unlock()
 
@@ -241,6 +245,7 @@ final class MediaDaemon: @unchecked Sendable {
         lock.lock()
         let pending = waiters
         waiters.removeAll()
+        permits.removeAll()
         let reason = errorTail.trimmingCharacters(in: .whitespacesAndNewlines)
         if let process, !process.isRunning {
             ActiveProcessRegistry.shared.remove(process)
@@ -296,6 +301,7 @@ final class MediaDaemon: @unchecked Sendable {
     private func finish(_ identifier: Int, with result: Result<Reply, any Error>) {
         lock.lock()
         let waiter = waiters.removeValue(forKey: identifier)
+        permits.removeValue(forKey: identifier)
         lock.unlock()
         guard let waiter else { return }
         waiter.continuation.resume(with: result)

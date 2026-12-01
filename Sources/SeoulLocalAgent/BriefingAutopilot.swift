@@ -40,7 +40,6 @@ enum BriefingAutopilot {
         case lidClosed
         case inUse(idleSeconds: Int)
         case busy(String)
-        case hot
         case tooSoon(nextAt: Date)
         case failedTooOften
 
@@ -52,7 +51,6 @@ enum BriefingAutopilot {
             case .lidClosed: return "노트북이 닫혀 있습니다 — 닫히면 이 Mac은 잠들고, 잠든 동안에는 돌지 않습니다"
             case .inUse(let idle): return "아직 쓰고 있습니다 (\(idle / 60)분째 조용함 · \(Int(idleThreshold) / 60)분 필요)"
             case .busy(let what): return "\(what)이(가) 돌고 있습니다"
-            case .hot: return "기기가 뜨거워 미룹니다"
             case .tooSoon(let next):
                 let formatter = DateFormatter()
                 formatter.locale = Locale(identifier: "ko_KR")
@@ -76,7 +74,6 @@ enum BriefingAutopilot {
         var idleSeconds: TimeInterval
         /// 지금 돌고 있는 다른 일의 이름. 없으면 `nil`.
         var busyWith: String?
-        var isHot: Bool
         var lastAttemptAt: Date?
         var consecutiveFailures: Int
     }
@@ -94,7 +91,6 @@ enum BriefingAutopilot {
         guard conditions.isOnPower else { return .onBattery }
         guard !conditions.isLidClosed else { return .lidClosed }
         if let busy = conditions.busyWith { return .busy(busy) }
-        guard !conditions.isHot else { return .hot }
         if let last = conditions.lastAttemptAt, conditions.now.timeIntervalSince(last) < minimumInterval {
             return .tooSoon(nextAt: last.addingTimeInterval(minimumInterval))
         }
@@ -135,12 +131,7 @@ enum BriefingAutopilot {
         CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .init(rawValue: ~0)!)
     }
 
-    static var isHot: Bool {
-        switch ProcessInfo.processInfo.thermalState {
-        case .serious, .critical: true
-        default: false
-        }
-    }
+
 }
 
 /// 도는 동안 이 Mac이 유휴로 잠들지 않게 잡아 두는 표.

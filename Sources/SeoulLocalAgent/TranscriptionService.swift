@@ -1,4 +1,6 @@
 import Foundation
+import AppKit
+import Observation
 
 struct TranscriptionService {
     struct Result {
@@ -16,7 +18,9 @@ struct TranscriptionService {
         try Keychain.save(token, service: tokenService, account: tokenAccount)
     }
 
-    func transcribe(_ fileURL: URL, asrModel: ASRModelChoice, diarization: DiarizationChoice, timestampMode: TranscriptionTimestampMode, language: TranscriptionLanguage, progress: @escaping @Sendable (String) async -> Void) async throws -> Result {
+    /// - Parameter recognition: how much of the recognition stage is done (0…1), as
+    ///   the runner reports it after each chunk. Only the 녹음·전사 screen asks.
+    func transcribe(_ fileURL: URL, asrModel: ASRModelChoice, diarization: DiarizationChoice, timestampMode: TranscriptionTimestampMode, language: TranscriptionLanguage, interactive: Bool = false, recognition: (@Sendable (Double) async -> Void)? = nil, progress: @escaping @Sendable (String) async -> Void) async throws -> Result {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             throw AgentError.processFailed("드롭한 녹음 파일을 찾을 수 없습니다.")
         }
@@ -40,7 +44,7 @@ struct TranscriptionService {
         if let local = Self.localModelDirectory(for: asrModel),
            !FileManager.default.fileExists(atPath: local.appending(path: "weights.safetensors").path) {
             let command = Self.conversionCommand(for: asrModel) ?? ""
-            throw AgentError.processFailed("‘\(asrModel.title)’ 모델이 아직 준비되지 않았습니다. 프로젝트 폴더에서 `\(command)`를 실행한 뒤 다시 시도해 주세요.")
+            throw AgentError.processFailed("‘\(asrModel.title)’ 모델이 아직 준비되지 않았습니다. 터미널에서 `\(command)`를 실행한 뒤 다시 시도해 주세요.")
         }
         let token = try? Keychain.string(service: Self.tokenService, account: Self.tokenAccount)
         guard !diarization.isEnabled || (token?.isEmpty == false) else {
@@ -51,12 +55,16 @@ struct TranscriptionService {
         defer { try? FileManager.default.removeItem(at: outputDirectory) }
         let statusURL = outputDirectory.appending(path: "status.json")
 
+        await progress("로컬 AI 작업 순서를 기다리고 있습니다.")
+        let permit = try await LocalModelCoordinator.shared.acquire(interactive ? "받아쓰기" : "전사", interactive: interactive)
+        defer { Task { await LocalModelCoordinator.shared.release(permit) } }
         await progress("1/4 · 전사 모델을 처음 준비하고 있습니다.")
         let monitor = Task {
             var previousBytes: Int64 = 0
             var stableTicks = 0
             while !Task.isCancelled {
                 if let status = Self.readStatus(at: statusURL) {
+                    if status.stage == "asr", let fraction = status.progress { await recognition?(fraction) }
                     await progress(Self.statusProgress(status))
                     try? await Task.sleep(for: .seconds(1))
                     continue
@@ -125,7 +133,11 @@ struct TranscriptionService {
             guard !text.isEmpty else {
                 throw AgentError.processFailed("음성을 감지하지 못했습니다. 무음이거나 너무 짧은 녹음인지 확인해 주세요.")
             }
-            return [TranscriptSegment(id: "segment-0", start: nil, end: nil, speaker: nil, text: text)]
+            // No segments, not one segment holding the whole text again: an untimed
+            // run kept every transcript twice in `transcripts.json`. Everything that
+            // reads a run falls back to `text` when `segments` is empty, so runs saved
+            // with the old single segment still read the same.
+            return []
         }
         return segments.enumerated().compactMap { index, segment in
             let text = (segment["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -223,10 +235,18 @@ struct TranscriptionService {
     /// type it, so a missing model is a one-line fix instead of a search.
     static func conversionCommand(for model: ASRModelChoice) -> String? {
         switch model {
-        case .qwen06B8Bit: ".venv-transcription/bin/python scripts/convert-qwen3-asr-8bit.py 0.6B"
-        case .qwen17B: ".venv-transcription/bin/python scripts/convert-qwen3-asr-8bit.py 1.7B"
+        case .qwen06B8Bit: conversion("0.6B")
+        case .qwen17B: conversion("1.7B")
         case .qwen06B, .qwen17BSpeculative: nil
         }
+    }
+
+    /// Absolute and quoted: an app installed from the `.dmg` has no project folder
+    /// to run a relative command from.
+    private static func conversion(_ size: String) -> String {
+        let python = ProjectRoot.resolving(".venv-transcription/bin/python")
+        let script = ProjectRoot.resolving("scripts/convert-qwen3-asr-8bit.py")
+        return "\"\(python)\" \"\(script)\" \(size)"
     }
 
     /// The pre-status progress hint must watch the cache of the model that was
@@ -282,5 +302,99 @@ struct TranscriptionService {
         default: prefix = "1/4"
         }
         return "\(prefix) · \(status.detail)"
+    }
+}
+
+/// Writes `transcripts.json` off the main thread, one snapshot after another in the
+/// order they were handed over. It is megabytes of text, and encoding and replacing
+/// it on the main thread stalled the screen after every transcription, AI 정리,
+/// rename and delete. A quit waits for whatever is still queued.
+final class TranscriptArchiveWriter: Sendable {
+    static let shared = TranscriptArchiveWriter()
+    private let queue = DispatchQueue(label: "kr.ac.snu.local-agent.transcript-archive", qos: .utility)
+
+    private init() {
+        let queue = self.queue
+        // Posted on the main thread while the app quits; waiting here keeps the last
+        // transcript from being lost to a quit that lands mid-write. The center keeps
+        // a block observer alive by itself, and this one is never removed.
+        _ = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil
+        ) { _ in queue.sync {} }
+    }
+
+    func save(_ archive: TranscriptArchive, onFailure: @escaping @MainActor @Sendable (String) -> Void) {
+        queue.async {
+            guard let failure = archive.saveReportingFailure() else { return }
+            Task { @MainActor in onFailure(failure) }
+        }
+    }
+
+    /// Waits for every write handed over so far. For tests.
+    func drain() { queue.sync {} }
+}
+
+/// How far the running transcription is, measured rather than assumed.
+///
+/// The bar used to sit at the step it was on — half full for the whole of
+/// recognition, which is nearly the whole job — and the time left came from a
+/// fixed per-model factor. The runner already reports its progress after every
+/// chunk; this keeps that, and the rate this run is actually going at.
+@MainActor
+@Observable
+final class TranscriptionMeter {
+    static let shared = TranscriptionMeter()
+
+    /// 0…1 of the recognition stage, as of the runner's last report.
+    private(set) var recognized: Double?
+    /// When the model work began — after the wait for a turn, which says nothing
+    /// about how long the work itself takes.
+    @ObservationIgnored private(set) var workStartedAt: Date?
+    @ObservationIgnored private var firstSample: (time: Date, fraction: Double)?
+    @ObservationIgnored private var lastSample: (time: Date, fraction: Double)?
+
+    func reset() {
+        recognized = nil
+        workStartedAt = nil
+        firstSample = nil
+        lastSample = nil
+    }
+
+    func markWorkStarted(at date: Date = Date()) {
+        if workStartedAt == nil { workStartedAt = date }
+    }
+
+    func record(recognized fraction: Double, at date: Date = Date()) {
+        let value = min(1, max(0, fraction))
+        if recognized != value { recognized = value }
+        if firstSample == nil { firstSample = (date, value) }
+        if lastSample.map({ $0.fraction != value }) ?? true { lastSample = (date, value) }
+    }
+
+    /// Seconds of recognition left at the pace this run has kept between two of
+    /// its own reports. Nil until there are two to compare.
+    func remainingRecognition(now: Date = Date()) -> TimeInterval? {
+        guard let first = firstSample, let last = lastSample,
+              last.fraction > first.fraction, last.fraction < 1 else { return nil }
+        let elapsed = last.time.timeIntervalSince(first.time)
+        guard elapsed > 0 else { return nil }
+        let rate = (last.fraction - first.fraction) / elapsed
+        return max(0, (1 - last.fraction) / rate - now.timeIntervalSince(last.time))
+    }
+
+    /// Processing seconds per second of audio, from earlier runs with the same
+    /// model and the same 화자·시간 settings. The median, so one interrupted or
+    /// unusually slow run does not set the estimate. Nil when there is none yet.
+    static func measuredRatio(runs: [TranscriptRun], audioDurations: [String: TimeInterval],
+                              model: ASRModelChoice, diarization: DiarizationChoice,
+                              timestampMode: TranscriptionTimestampMode) -> Double? {
+        let ratios = runs.compactMap { run -> Double? in
+            guard !run.isLegacy, run.duration > 0, run.settings.asrModel == model,
+                  run.settings.diarization == diarization, run.settings.timestampMode == timestampMode,
+                  let audio = audioDurations[run.recordingID], audio >= 30 else { return nil }
+            return run.duration / audio
+        }.sorted()
+        guard !ratios.isEmpty else { return nil }
+        return ratios[ratios.count / 2]
     }
 }

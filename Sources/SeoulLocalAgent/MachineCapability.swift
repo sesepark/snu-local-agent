@@ -39,8 +39,8 @@ enum LocalModelCatalog {
 
     /// 국산 모델. 자동 선택 목록에는 넣지 않는다 — 위 세 개는 전부 MoE라 같은 메모리에서
     /// 몇 배 빠르고, EXAONE은 조밀(dense) 모델이라 자동으로 고르면 느려진 이유를 사용자가
-    /// 알 수 없다. 대신 설정에서 한 번 눌러 고를 수 있게 따로 둔다. 한국어 공지와 메일이
-    /// 입력의 대부분이라, 한국어로 학습된 모델을 쓰고 싶다는 선택은 근거가 있다.
+    /// 알 수 없다. 대신 설정에서 한 번 눌러 고를 수 있게 따로 둔다. 32GB 미만의 Mac에서는
+    /// 위 셋이 모두 메모리 절반을 넘으므로, 이 목록이 로컬로 브리핑을 돌리는 유일한 길이다.
     static let exaone78 = Entry(tag: "exaone3.5:7.8b", gigabytes: 4.8,
                                 summary: "LG AI Research의 한국어·영어 모델. 16GB 맥에서도 돕니다.")
     static let exaone32 = Entry(tag: "exaone3.5:32b", gigabytes: 19.0,

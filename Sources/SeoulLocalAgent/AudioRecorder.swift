@@ -123,7 +123,7 @@ final class AudioRecorder: NSObject, ObservableObject, @preconcurrency AVAudioRe
 
     /// `applicationWillTerminate` is outside the view tree, and a take that is not
     /// closed there is a file no player can open. Same reason as
-    /// `MusicPlayerModel.current`.
+    /// `PrintModel.current`.
     private(set) static weak var current: AudioRecorder?
 
     @Published private(set) var isRecording = false

@@ -128,17 +128,17 @@ enum ConnectionProbe {
                 detail: working.joined(separator: ", ")
             )
         }
-        let names = broken.map(\.0)
+        let names = broken.filter { GmailReadPolicy.failure($0.1) == .authentication }.map(\.0)
         return ConnectionCheck(
             id: gmailID, title: "Gmail", symbol: "envelope",
             state: working.isEmpty ? .failed : .warning,
             summary: working.isEmpty
                 ? "\(broken.count)개 계정 모두 읽지 못했습니다."
                 : "\(broken.count)개 계정을 읽지 못했습니다. \(working.count)개는 정상입니다.",
-            detail: broken.map { "\($0.0): \($0.1)" }.joined(separator: "\n"),
+            detail: broken.map { "\($0.0): \(GmailReadPolicy.summary($0.1))" }.joined(separator: "\n"),
             // Testing 상태의 OAuth 클라이언트는 리프레시 토큰이 7일이면 만료된다.
             // 그때 필요한 것은 정확히 이 한 줄이고, 범위를 좁혀 두는 것이 중요하다.
-            remedy: .copyCommand("gog --readonly auth add \(names.joined(separator: " ")) --services gmail --timeout 15m")
+            remedy: names.isEmpty ? nil : .copyCommand("gog --readonly auth add \(names.joined(separator: " ")) --services gmail --timeout 15m")
         )
     }
 
@@ -273,69 +273,12 @@ enum ConnectionProbe {
         }
     }
 
-    // MARK: - API 모델
-
-    /// 주소·키·모델 이름 중 무엇이 빠졌는지를 먼저 말하고, 다 있으면 실제로 한 번
-    /// 물어본다. `/models`를 내지 않는 게이트웨이도 있으므로 그 실패는 경고까지만이다 —
-    /// 분류는 `/chat/completions`로 하고, 그쪽이 되는지는 여기서 알 수 없다.
-    static func remoteModel() async -> ConnectionCheck {
-        let title = "판단 모델 (API)"
-        if let problem = InferenceSettings.remoteConfigurationProblem() {
-            return ConnectionCheck(
-                id: modelID, title: title, symbol: "cloud", state: .failed,
-                summary: "API 설정이 아직 끝나지 않았습니다.", detail: problem
-            )
-        }
-        guard let base = URL(string: InferenceSettings.baseURL) else {
-            return ConnectionCheck(id: modelID, title: title, symbol: "cloud", state: .failed,
-                                   summary: "API 주소 형식이 올바르지 않습니다.",
-                                   detail: InferenceSettings.baseURL)
-        }
-        var request = URLRequest(url: base.appending(path: "models"))
-        request.timeoutInterval = 15
-        request.setValue("Bearer \(InferenceSettings.apiKey ?? "")", forHTTPHeaderField: "Authorization")
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard 200..<300 ~= status else {
-                let state: ConnectionCheck.State = (status == 401 || status == 403) ? .failed : .warning
-                return ConnectionCheck(
-                    id: modelID, title: title, symbol: "cloud", state: state,
-                    summary: state == .failed ? "API 키가 거부되었습니다." : "모델 목록을 읽지 못했습니다 (HTTP \(status)).",
-                    detail: StructuredInference.remoteFailure(status: status, body: data)
-                )
-            }
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            let names = ((root?["data"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
-            let wanted = InferenceSettings.remoteModel
-            if !names.isEmpty, !names.contains(wanted) {
-                return ConnectionCheck(
-                    id: modelID, title: title, symbol: "cloud", state: .warning,
-                    summary: "\(wanted)이 목록에 없습니다.",
-                    detail: "이 키로 쓸 수 있는 모델: \(names.prefix(6).joined(separator: ", "))"
-                )
-            }
-            return ConnectionCheck(
-                id: modelID, title: title, symbol: "cloud", state: .ok,
-                summary: "\(wanted) 준비됨.",
-                detail: "분류는 \(InferenceSettings.baseURL)로 전송됩니다. 파일 변환·전사·문서 인식은 계속 이 Mac 안에서만 처리됩니다."
-            )
-        } catch {
-            return ConnectionCheck(
-                id: modelID, title: title, symbol: "cloud", state: .failed,
-                summary: "API에 연결하지 못했습니다.",
-                detail: "\(InferenceSettings.baseURL) — \(error.localizedDescription)"
-            )
-        }
-    }
-
     // MARK: - 로컬 모델
 
     /// Both halves matter and they fail differently: Ollama not running is a
     /// connection error, while a model that was never pulled is a 404 that used
     /// to reach the user as the bare words "로컬 모델 HTTP 오류".
     static func model() async -> ConnectionCheck {
-        if InferenceSettings.backend == .remote { return await remoteModel() }
         let machine = MachineCapability.current
         // Said before Ollama is even contacted, because on such a machine a green
         // "준비됨" would be the wrong answer even if the model were installed: the
@@ -347,7 +290,7 @@ enum ConnectionProbe {
                 id: modelID, title: "로컬 모델", symbol: "cpu", state: .warning,
                 summary: "이 맥에서는 로컬 모델이 버겁습니다.",
                 detail: "\(machine.summary) 가장 작은 \(smallest.tag)도 \(String(format: "%.1f", smallest.gigabytes))GB여서 절반인 \(budget)GB를 넘습니다. "
-                    + "그래도 시도하려면 설정에서 모델을 직접 지정할 수 있습니다."
+                    + "설정 › 브리핑 › 브리핑 모델에서 더 작은 모델(예: exaone3.5:7.8b)을 고를 수 있습니다."
             )
         }
         var request = URLRequest(url: AppConfig.ollamaURL.appending(path: "api/tags"))
@@ -448,6 +391,9 @@ extension ConnectionProbe {
                     detail: "학기 사이라 아직 과목이 열리지 않았을 수 있습니다. 학기 중인데도 비어 있다면 토큰이 다른 계정의 것입니다."
                 )
             }
+            // 과목 목록만 살아 있는지 물어보고 끝낸다. 과제·미제출·쪽지·일정까지 여기서
+            // 다시 읽으면 연결 상태 한 번이 수집 한 번만큼 걸린다. 대신 마지막 수집이
+            // 적어 둔 스냅샷을 세어 보여 준다 — 공짜이고, 언제 기준인지 함께 적는다.
             var lines = [courses.map(\.shortName).joined(separator: ", ")]
             let snapshot = ETLDeadlineSnapshot.load()
             if snapshot.updatedAt > .distantPast {
@@ -524,11 +470,14 @@ final class ConnectionHealthModel: ObservableObject {
     private var task: Task<Void, Never>?
     private var lastAutomaticCheckStartedAt: Date?
 
+    /// Moving between settings panes should not repeatedly hit every remote
+    /// service. A manual check is always available and bypasses this cooldown.
     static let automaticCheckCooldown: TimeInterval = 5 * 60
 
     var problemCount: Int { checks.filter { $0.state == .failed || $0.state == .warning }.count }
 
-    /// A manual refresh bypasses the automatic pane-entry cooldown.
+    /// Nothing runs on its own: opening the pane does not start network traffic
+    /// or spawn `gog`, both of which are things the user should ask for.
     func check() {
         guard !isChecking else { return }
         isChecking = true
@@ -590,15 +539,9 @@ struct BriefingHealth: Equatable, Sendable {
     var newestDateKey: String?
     var failures: [String] = []
 
+    /// One decode of `state.json`; this used to decode it twice.
     static func load(store: StateStore = StateStore()) -> BriefingHealth {
-        let state = store.load()
-        let newest = state.dailyBriefings.values.sorted { $0.updatedAt > $1.updatedAt }.first
-        return BriefingHealth(
-            lastSuccessAt: state.lastSuccessAt,
-            lastError: state.lastError,
-            newestDateKey: newest?.dateKey,
-            failures: newest?.failures ?? []
-        )
+        BriefingHealth(store.loadResult)
     }
 
     /// Whole days between the last success and now, in Seoul.
@@ -645,10 +588,26 @@ struct BriefingHealth: Equatable, Sendable {
         formatter.timeZone = KoreanDeadline.timeZone
         formatter.dateFormat = "M월 d일 HH:mm"
         let when = formatter.string(from: lastSuccessAt)
+        if !failures.isEmpty { return "마지막 저장 \(when) · 일부 소스 실패" }
         switch days {
         case 0: return "마지막 성공 오늘 \(when)"
         case 1: return "마지막 성공 어제 \(when)"
         default: return "마지막 성공 \(when) · \(days)일 전"
         }
+    }
+}
+
+extension BriefingHealth {
+    /// From a load of `state.json` that someone already made, so a screen that
+    /// needs both the briefings and this line pays for one decode.
+    init(_ result: LocalFileStorage.LoadResult<PersistentState>) {
+        let state = result.value(or: PersistentState())
+        let newest = state.dailyBriefings.values.max { $0.updatedAt < $1.updatedAt }
+        self.init(
+            lastSuccessAt: state.lastSuccessAt,
+            lastError: result.issue ?? state.lastError,
+            newestDateKey: newest?.dateKey,
+            failures: newest?.failures ?? []
+        )
     }
 }

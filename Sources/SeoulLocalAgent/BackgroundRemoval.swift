@@ -223,6 +223,7 @@ final class MattingDaemon: @unchecked Sendable {
     private var process: Process?
     private var standardInput: FileHandle?
     private var waiters: [Int: Waiter] = [:]
+    private var permits: [Int: LocalModelPermit] = [:]
     /// Requests cancelled before their continuation was registered; without
     /// this a cancel that lands first would be silently ignored.
     private var cancelled: Set<Int> = []
@@ -243,6 +244,7 @@ final class MattingDaemon: @unchecked Sendable {
         guard let runnerValue = model.runnerValue else {
             throw AgentError.processFailed("이 모델은 Python 러너를 사용하지 않습니다.")
         }
+        let permit = LocalModelPermit(try await LocalModelCoordinator.shared.acquire("누끼 따기"))
         let identifier = reserveIdentifier()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -268,6 +270,7 @@ final class MattingDaemon: @unchecked Sendable {
                     continuation.resume(throwing: error)
                     return
                 }
+                permits[identifier] = permit
                 waiters[identifier] = Waiter(continuation: continuation, progress: progress)
                 let handle = standardInput
                 lock.unlock()
@@ -326,7 +329,7 @@ final class MattingDaemon: @unchecked Sendable {
     private func startLocked() throws {
         if let process, process.isRunning { return }
         guard FileManager.default.isExecutableFile(atPath: Self.executable) else {
-            throw AgentError.processFailed("누끼용 Python 환경을 찾지 못했습니다. 터미널에서 `scripts/setup-matting-env.sh`를 실행해 주세요.")
+            throw AgentError.processFailed("누끼용 Python 환경을 찾지 못했습니다. 터미널에서 `\(ProjectRoot.setupCommand("setup-matting-env.sh"))`를 실행해 주세요.")
         }
         guard FileManager.default.fileExists(atPath: Self.runnerScript) else {
             throw AgentError.processFailed("누끼 실행 스크립트를 찾지 못했습니다: \(Self.runnerScript)")
@@ -390,6 +393,7 @@ final class MattingDaemon: @unchecked Sendable {
         self.standardInput = nil
         let pending = waiters
         waiters.removeAll()
+        permits.removeAll()
         cancelled.removeAll()
         lock.unlock()
 
@@ -407,6 +411,7 @@ final class MattingDaemon: @unchecked Sendable {
         lock.lock()
         let pending = waiters
         waiters.removeAll()
+        permits.removeAll()
         let reason = errorTail.trimmingCharacters(in: .whitespacesAndNewlines)
         if let process, !process.isRunning {
             ActiveProcessRegistry.shared.remove(process)

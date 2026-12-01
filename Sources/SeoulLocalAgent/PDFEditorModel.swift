@@ -25,16 +25,22 @@ final class PDFEditorModel: ObservableObject {
     @Published private(set) var revision = 0
     /// Set when a dropped file turned out to be locked; the view puts up a sheet.
     @Published var passwordPrompt: URL?
+    private struct PendingOpen {
+        var urls: [URL]
+        var appending: Bool
+        var passwords: [URL: String] = [:]
+    }
+    private var pendingOpen: PendingOpen?
 
-    private var undoStack: [Data] = []
+    private var undoStack = BoundedUndoHistory(byteLimit: 120 * 1024 * 1024, countLimit: 8)
     /// Eight steps, and nothing over 120 MB is kept: a snapshot is the whole
     /// file, and a scanned textbook would otherwise fill memory with history.
-    private static let undoLimit = 8
-    private static let undoSizeLimit = 120 * 1024 * 1024
 
     var pageCount: Int { document?.pageCount ?? 0 }
     var isEmpty: Bool { document == nil }
-    var canUndo: Bool { !undoStack.isEmpty }
+    /// Not while a 서명·워터마크 run is going: its undo step is already on the
+    /// stack, and popping it mid-run would leave the run to discard another.
+    var canUndo: Bool { !undoStack.isEmpty && !isBusy }
     var hasSelection: Bool { !selection.isEmpty }
 
     var selectionText: String {
@@ -44,41 +50,33 @@ final class PDFEditorModel: ObservableObject {
 
     // MARK: 열기
 
+    /// A 서명·워터마크 run is redrawing the document off the main thread.
+    /// Anything that would change or replace it now is turned away rather
+    /// than raced: the run's undo step and its result both assume the document
+    /// it started from.
+    private func refusedWhileBusy() -> Bool {
+        guard isBusy else { return false }
+        status = "서명·워터마크를 넣는 중입니다. 끝난 뒤에 다시 해 주세요."
+        return true
+    }
+
     func open(_ urls: [URL], password: String? = nil) {
+        guard !refusedWhileBusy() else { return }
         let pdfs = urls.filter { $0.pathExtension.lowercased() == "pdf" }
         guard !pdfs.isEmpty else {
             error = "PDF 파일만 넣을 수 있습니다."
             return
         }
-        do {
-            var documents: [PDFDocument] = []
-            for url in pdfs {
-                do {
-                    documents.append(try PDFToolbox.load(url, password: password))
-                } catch {
-                    // A locked file is a question, not a failure: the sheet asks
-                    // for the password and calls back in here.
-                    if PDFDocument(url: url)?.isLocked == true, password == nil {
-                        passwordPrompt = url
-                        return
-                    }
-                    throw error
-                }
-            }
-            let merged = documents.count == 1 ? documents[0] : PDFToolbox.merge(documents)
-            adopt(merged, name: pdfs.count == 1 ? pdfs[0].lastPathComponent : "합친 문서 \(pdfs.count)개")
-            status = pdfs.count == 1
-                ? "\(pdfs[0].lastPathComponent)을(를) 열었습니다."
-                : "\(pdfs.count)개를 순서대로 합쳤습니다."
-        } catch {
-            self.error = Self.message(for: error)
-        }
+        var request = PendingOpen(urls: pdfs, appending: false)
+        if let password { request.passwords = Dictionary(uniqueKeysWithValues: Set(pdfs).map { ($0, password) }) }
+        completeOpen(request)
     }
 
     /// Adds more pages to what is already open, which is the other half of
     /// "합치기" — the first drop opens, every drop after appends.
     func append(_ urls: [URL]) {
-        guard let current = document else {
+        guard !refusedWhileBusy() else { return }
+        guard document != nil else {
             open(urls)
             return
         }
@@ -87,14 +85,57 @@ final class PDFEditorModel: ObservableObject {
             error = "PDF 파일만 붙일 수 있습니다."
             return
         }
+        completeOpen(PendingOpen(urls: pdfs, appending: true))
+    }
+
+    func unlockPendingDocument(password: String) {
+        guard !refusedWhileBusy() else { return }
+        guard var request = pendingOpen, let url = passwordPrompt else { return }
+        request.passwords[url] = password
+        completeOpen(request)
+    }
+
+    func cancelPendingOpen() {
+        pendingOpen = nil
+        passwordPrompt = nil
+    }
+
+    /// Keep the entire ordered batch until every password is supplied. Nothing
+    /// already open is replaced or appended while one file is still locked.
+    private func completeOpen(_ request: PendingOpen) {
         do {
-            let added = try pdfs.map { try PDFToolbox.load($0) }
-            let before = current.pageCount
-            snapshot()
-            adopt(PDFToolbox.merge([current] + added), name: sourceName)
-            selection = Set(before ..< pageCount)
-            status = "\(added.reduce(0) { $0 + $1.pageCount })쪽을 뒤에 붙였습니다."
+            var documents: [PDFDocument] = []
+            for url in request.urls {
+                do {
+                    documents.append(try PDFToolbox.load(url, password: request.passwords[url]))
+                } catch {
+                    if PDFDocument(url: url)?.isLocked == true {
+                        pendingOpen = request
+                        passwordPrompt = url
+                        self.error = request.passwords[url] == nil ? nil : "암호가 맞지 않습니다. 다시 입력해 주세요."
+                        return
+                    }
+                    throw error
+                }
+            }
+            if request.appending, let current = document {
+                let before = current.pageCount
+                snapshot()
+                adopt(PDFToolbox.merge([current] + documents), name: sourceName)
+                selection = Set(before ..< pageCount)
+                status = "\(documents.reduce(0) { $0 + $1.pageCount })쪽을 뒤에 붙였습니다."
+            } else {
+                let merged = documents.count == 1 ? documents[0] : PDFToolbox.merge(documents)
+                undoStack.removeAll()
+                selection = []
+                adopt(merged, name: request.urls.count == 1 ? request.urls[0].lastPathComponent : "합친 문서 \(request.urls.count)개")
+                status = request.urls.count == 1
+                    ? "\(request.urls[0].lastPathComponent)을(를) 열었습니다."
+                    : "\(request.urls.count)개를 순서대로 합쳤습니다."
+            }
+            cancelPendingOpen()
         } catch {
+            cancelPendingOpen()
             self.error = Self.message(for: error)
         }
     }
@@ -109,24 +150,33 @@ final class PDFEditorModel: ObservableObject {
     }
 
     func close() {
+        guard !refusedWhileBusy() else { return }
+        cancelPendingOpen()
         document = nil
         sourceName = ""
         summary = ""
         selection = []
-        undoStack = []
+        undoStack.removeAll()
         revision += 1
         status = "PDF를 열면 쪽을 고르고 정리할 수 있습니다."
     }
 
     // MARK: 되돌리기
 
-    private func snapshot() {
-        guard let data = document?.dataRepresentation(), data.count <= Self.undoSizeLimit else { return }
-        undoStack.append(data)
-        if undoStack.count > Self.undoLimit { undoStack.removeFirst() }
+    @discardableResult
+    private func snapshot() -> Bool {
+        guard let data = document?.dataRepresentation(), undoStack.append(data) else {
+            undoStack.removeAll()
+            status = "문서가 커서 이번 편집은 되돌릴 수 없습니다. 원본은 보존됩니다."
+            return false
+        }
+        return true
     }
 
+    var undoBytes: Int { undoStack.bytes }
+
     func undo() {
+        guard !refusedWhileBusy() else { return }
         guard let data = undoStack.popLast(), let restored = PDFDocument(data: data) else { return }
         adopt(restored, name: sourceName)
         status = "한 단계 되돌렸습니다."
@@ -146,6 +196,7 @@ final class PDFEditorModel: ObservableObject {
     }
 
     func deleteSelected() {
+        guard !refusedWhileBusy() else { return }
         guard let current = document, !selection.isEmpty else { return }
         guard selection.count < current.pageCount else {
             error = "모든 쪽을 지울 수는 없습니다."
@@ -159,6 +210,7 @@ final class PDFEditorModel: ObservableObject {
     }
 
     func rotateSelected(by degrees: Int) {
+        guard !refusedWhileBusy() else { return }
         guard let current = document else { return }
         let targets = selection.isEmpty ? Set(0 ..< current.pageCount) : selection
         snapshot()
@@ -167,6 +219,7 @@ final class PDFEditorModel: ObservableObject {
     }
 
     func moveSelected(by offset: Int) {
+        guard !refusedWhileBusy() else { return }
         guard let current = document, !selection.isEmpty else { return }
         let first = selection.min() ?? 0
         let destination = max(0, min(current.pageCount - selection.count, first + offset))
@@ -179,6 +232,7 @@ final class PDFEditorModel: ObservableObject {
     }
 
     func keepOnlySelected() {
+        guard !refusedWhileBusy() else { return }
         guard let current = document, !selection.isEmpty else { return }
         snapshot()
         adopt(PDFToolbox.extracting(selection.sorted(), from: current), name: sourceName)
@@ -200,7 +254,7 @@ final class PDFEditorModel: ObservableObject {
     // MARK: 도장·워터마크
 
     func stamp(image url: URL, stamp: PDFStamp, scope: PDFStampScope) {
-        guard let current = document else { return }
+        guard let current = document, !isBusy else { return }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else {
@@ -212,22 +266,22 @@ final class PDFEditorModel: ObservableObject {
             error = "넣을 쪽을 먼저 골라 주세요."
             return
         }
-        run("서명을 넣고 있습니다.") { scratch in
-            try PDFToolbox.stamped(current, image: image, stamp: stamp, pages: pages, into: scratch)
+        run("서명을 넣고 있습니다.") { copy, scratch in
+            _ = try PDFToolbox.stamped(copy, image: image, stamp: stamp, pages: pages, into: scratch)
         } finished: { [weak self] in
             self?.status = "\(pages.count)쪽에 서명을 넣었습니다."
         }
     }
 
     func watermark(_ watermark: PDFWatermark, scope: PDFStampScope) {
-        guard let current = document else { return }
+        guard let current = document, !isBusy else { return }
         let pages = scope.indexes(pageCount: current.pageCount, selected: selection)
         guard !pages.isEmpty else {
             error = "넣을 쪽을 먼저 골라 주세요."
             return
         }
-        run("워터마크를 넣고 있습니다.") { scratch in
-            try PDFToolbox.watermarked(current, watermark: watermark, pages: pages, into: scratch)
+        run("워터마크를 넣고 있습니다.") { copy, scratch in
+            _ = try PDFToolbox.watermarked(copy, watermark: watermark, pages: pages, into: scratch)
         } finished: { [weak self] in
             self?.status = "\(pages.count)쪽에 워터마크를 넣었습니다."
         }
@@ -235,31 +289,67 @@ final class PDFEditorModel: ObservableObject {
 
     /// Both overlay operations write a whole new file, which on a big scan takes
     /// long enough that the screen has to say so.
+    ///
+    /// The redrawing runs off the main thread, on a private copy made from the
+    /// same bytes the undo step keeps — the document on screen is never touched
+    /// from another thread. It used to run inline, so the window froze and the
+    /// message above never reached the screen.
     private func run(
         _ message: String,
-        work: @escaping (URL) throws -> PDFDocument,
+        work: @escaping @Sendable (PDFDocument, URL) throws -> Void,
         finished: @escaping () -> Void
     ) {
-        isBusy = true
-        status = message
-        snapshot()
+        guard let current = document else { return }
         let scratch: URL
         do {
             scratch = try ToolWorkspace.directory("PDFEdit").appending(path: "작업-\(UUID().uuidString.prefix(6)).pdf")
         } catch {
             self.error = "작업 폴더를 만들지 못했습니다: \(error.localizedDescription)"
-            isBusy = false
             return
         }
-        do {
-            let result = try work(scratch)
-            adopt(result, name: sourceName)
-            finished()
-        } catch {
-            undoStack.removeLast()
-            self.error = Self.message(for: error)
+        isBusy = true
+        status = message
+        let startedAt = revision
+        Task { [weak self] in
+            // One frame for the busy state to reach the screen before the
+            // document is serialised for undo, which still happens here.
+            try? await Task.sleep(for: .milliseconds(50))
+            guard let self else { return }
+            defer { self.isBusy = false }
+            guard self.document === current, let data = current.dataRepresentation() else {
+                self.error = "PDF를 다시 그리지 못했습니다."
+                return
+            }
+            let recordedUndo = self.undoStack.append(data)
+            if !recordedUndo {
+                self.undoStack.removeAll()
+                self.status = "문서가 커서 이번 편집은 되돌릴 수 없습니다. 원본은 보존됩니다."
+            }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    guard let copy = PDFDocument(data: data) else {
+                        throw AgentError.processFailed("PDF를 다시 그리지 못했습니다.")
+                    }
+                    try work(copy, scratch)
+                }.value
+                // Closed or replaced while this ran: the result belongs to a
+                // document that is no longer open.
+                guard self.revision == startedAt, self.document === current else {
+                    if recordedUndo, !self.undoStack.isEmpty { self.undoStack.removeLast() }
+                    try? FileManager.default.removeItem(at: scratch)
+                    self.status = "그사이 문서가 바뀌어 이번 결과는 넣지 않았습니다. 다시 시도해 주세요."
+                    return
+                }
+                guard let result = PDFDocument(url: scratch) else {
+                    throw AgentError.processFailed("다시 그린 PDF를 읽지 못했습니다.")
+                }
+                self.adopt(result, name: self.sourceName)
+                finished()
+            } catch {
+                if recordedUndo, !self.undoStack.isEmpty { self.undoStack.removeLast() }
+                self.error = Self.message(for: error)
+            }
         }
-        isBusy = false
     }
 
     // MARK: 저장
@@ -293,7 +383,7 @@ final class PDFEditorModel: ObservableObject {
         do {
             let directory = try ToolWorkspace.directory("Print")
             let stem = Self.saveName(sourceName, suffix: selection.isEmpty ? "인쇄" : "발췌")
-            let url = directory.appending(path: stem.hasSuffix(".pdf") ? stem : "\(stem).pdf")
+            let url = CompressionWorkspace.uniqueURL(in: directory, name: stem.hasSuffix(".pdf") ? stem : "\(stem).pdf")
             try PDFToolbox.write(source, to: url)
             status = selection.isEmpty
                 ? "\(current.pageCount)쪽을 프린트로 보냈습니다."

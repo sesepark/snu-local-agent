@@ -409,6 +409,19 @@ struct ImageCompressor: FileCompressor {
     /// source format was — including HEIC, which cwebp cannot open at all.
     /// TIFF looks like the better carrier and is not: cwebp answers a TIFF with
     /// "EXIF extraction from TIFF is unsupported" and silently drops the lot.
+    /// 형식 변환's WebP route: full size, the EXIF rotation baked into the
+    /// pixels (cwebp neither applies nor keeps it, so a portrait photo came out
+    /// sideways), and HEIC readable because ImageIO does the decoding.
+    static func writeWebP(_ source: URL, to destination: URL, quality: Double) async throws -> (width: Int, height: Int) {
+        guard let size = pixelSize(of: source) else {
+            throw AgentError.processFailed("사진을 읽지 못했습니다: \(source.lastPathComponent)")
+        }
+        let decoded = try decode(source, maxPixel: max(size.width, size.height))
+        let encoded = try await ImageCompressor().encodeWebP(decoded, quality: quality)
+        try encoded.data.write(to: destination, options: .atomic)
+        return (encoded.width, encoded.height)
+    }
+
     private func encodeWebP(_ decoded: Decoded, quality: Double) async throws -> Encoded {
         guard let cwebp = ImageOutputFormat.cwebpPath else {
             throw AgentError.processFailed("WebP로 저장하려면 `brew install webp`가 필요합니다.")

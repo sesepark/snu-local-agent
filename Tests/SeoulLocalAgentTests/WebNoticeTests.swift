@@ -39,6 +39,22 @@ struct WebNoticeTests {
         #expect(entries[1].published == nil)
     }
 
+    @Test("XML 선언 앞의 빈 줄이 있어도 RSS를 읽는다")
+    func parsesRSSWithLeadingWhitespace() {
+        let feed = """
+
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><item>
+          <title>서울대학교 로보틱스연구소 새 소식</title>
+          <link>https://robotics.snu.ac.kr/newsletter01/</link>
+          <description>새 연구소 소식입니다.</description>
+        </item></channel></rss>
+        """
+        let entries = FeedParserProbe.parse(feed, base: "https://robotics.snu.ac.kr/feed/")
+        #expect(entries.count == 1)
+        #expect(entries[0].link.absoluteString == "https://robotics.snu.ac.kr/newsletter01/")
+    }
+
     @Test("Atom 항목은 링크가 속성에 있어도 읽는다")
     func parsesAtomLinkAttribute() {
         let feed = """
@@ -87,6 +103,39 @@ struct WebNoticeTests {
         // Markup inside the anchor is stripped, not glued together.
         #expect(entries[1].title == "대학원 입시설명회 개최 안내")
         #expect(entries[1].link.absoluteString.hasPrefix("https://ece.snu.ac.kr/community/admissions"))
+    }
+
+    @Test("번호가 붙은 사이트 메뉴는 게시판 글로 세지 않는다")
+    func siteMenuWithIdsDoesNotFillTheCap() {
+        // 농생대 목록 페이지는 학과 메뉴(`?deptidx=28`) 43개가 글 목록보다 먼저
+        // 나온다. 메뉴가 40개 상한을 채워 실제 공지가 하나도 오지 않았다.
+        let menu = (0..<45).map { "<a href=\"/academics/undergraduate?deptidx=\($0 + 10)\">메뉴 학과 이름 \($0)</a>" }
+        let posts = (0..<5).map { "<a href=\"/board/notice?bm=v&amp;bbsidx=\(9000 + $0)&amp;page=1\">농생대 장학생 선발 안내 \($0)</a>" }
+        let html = "<html><body><nav>\(menu.joined())</nav><ul>\(posts.joined())</ul></body></html>"
+        let page = URL(string: "https://cals.snu.ac.kr/board/notice")!
+        let entries = HTMLNoticeExtractor.entries(in: html, pageURL: page)
+        #expect(entries.count == 5)
+        #expect(entries.allSatisfy { $0.link.path == "/board/notice" })
+    }
+
+    @Test("게시판 아래·같은 폴더의 글 주소는 받아들인다")
+    func boardPathRules() {
+        func ok(_ link: String, _ page: String) -> Bool {
+            HTMLNoticeExtractor.belongsToBoard(URL(string: link)!, pageURL: URL(string: page)!)
+        }
+        #expect(ok("https://music.snu.ac.kr/notice/1234", "https://music.snu.ac.kr/notice"))
+        #expect(ok("https://extra.snu.ac.kr/ptfol/pgm/view.do?dataSeq=1", "https://extra.snu.ac.kr/ptfol/pgm/index.do"))
+        #expect(ok("https://cls.snu.ac.kr/notice/?mod=document&uid=12", "https://cls.snu.ac.kr/notice/"))
+        #expect(!ok("https://cls.snu.ac.kr/?page_id=123", "https://cls.snu.ac.kr/notice/"))
+        #expect(!ok("https://cals.snu.ac.kr/academics/graduate?deptidx=33", "https://cals.snu.ac.kr/board/notice"))
+    }
+
+    @Test("제목의 숫자 문자 참조는 지우지 않고 글자로 바꾼다")
+    func decodesNumericEntities() {
+        #expect("학사&#183;대학원".decodingHTMLEntities() == "학사·대학원")
+        #expect("&#x27;AI&#8217; 특강".decodingHTMLEntities() == "'AI\u{2019} 특강")
+        #expect("&amp;lt;일반전형&amp;gt;".decodingHTMLEntities() == "&lt;일반전형&gt;")
+        #expect("&lt;일반전형&gt; R&amp;D".decodingHTMLEntities() == "<일반전형> R&D")
     }
 
     @Test("첫 수집은 기준선만 잡고 새 글을 만들지 않는다")
@@ -190,6 +239,45 @@ struct WebNoticeTests {
         #expect(sites[0].interest == .direct)
     }
 
+    @Test("설정 화면 입력은 웹 주소만 받아 게시판으로 만든다")
+    func createsSiteFromSettingsFields() throws {
+        let site = try WebNoticeConfiguration.site(
+            name: "  새 게시판  ",
+            pageAddress: " https://example.edu/학교 공지 ",
+            feedAddress: "https://example.edu/feed.xml",
+            interest: .programsOnly
+        )
+        #expect(site.name == "새 게시판")
+        #expect(site.url.scheme == "https")
+        #expect(site.url.absoluteString.contains("%ED%95%99%EA%B5%90"))
+        #expect(site.feed?.absoluteString == "https://example.edu/feed.xml")
+        #expect(site.interest == .programsOnly)
+        #expect(throws: WebNoticeConfigurationError.invalidAddress("게시판 주소")) {
+            try WebNoticeConfiguration.site(name: "로컬 파일", pageAddress: "file:///etc/hosts", feedAddress: "")
+        }
+    }
+
+    @Test("앱에서 추가한 게시판 목록을 설정 파일에 저장한다")
+    func savesSiteAddedInApp() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(path: "web-notices.json")
+        let custom = try WebNoticeConfiguration.site(
+            name: "새 공지",
+            pageAddress: "https://example.edu/notices",
+            feedAddress: ""
+        )
+
+        try WebNoticeConfiguration.save([custom], url: url)
+        let data = try Data(contentsOf: url)
+        let stored = try JSONDecoder().decode(WebNoticeConfiguration.self, from: data)
+        #expect(stored.sites == [custom])
+        #expect(throws: WebNoticeConfigurationError.duplicateAddress) {
+            try WebNoticeConfiguration.save([custom, custom], url: url)
+        }
+    }
+
     /// A shadow run promises to change nothing, but the seen-set was written
     /// anyway. Because the baseline is a one-off, a dry run spent it: the next
     /// real run believed it had already seen every post on every board and
@@ -232,6 +320,19 @@ struct WebNoticeTests {
         #expect(sites.contains { $0.name.contains("OGA") && $0.enabled })
         #expect(sites.contains { $0.name.contains("자유전공학부") && $0.enabled })
         #expect(sites.contains { $0.name.contains("비교과") && $0.enabled })
+        #expect(sites.contains {
+            $0.url.absoluteString == "https://eng.snu.ac.kr/communication/notice/notice" && $0.enabled
+        })
+        #expect(sites.contains {
+            $0.url.absoluteString == "https://gsds.snu.ac.kr/news/news-school/"
+                && $0.feed?.absoluteString == "https://gsds.snu.ac.kr/news/news-school/feed/"
+                && $0.enabled
+        })
+        #expect(sites.contains {
+            $0.url.absoluteString == "https://robotics.snu.ac.kr/"
+                && $0.feed?.absoluteString == "https://robotics.snu.ac.kr/feed/"
+                && $0.enabled
+        })
         // A board that cannot be read is kept but switched off, never silently
         // dropped, so the check tool can tell when the site is fixed.
         #expect(sites.contains { !$0.enabled })

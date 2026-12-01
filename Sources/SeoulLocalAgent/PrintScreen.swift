@@ -2,14 +2,14 @@ import SwiftUI
 import AppKit
 import Combine
 import PhotosUI
+import UniformTypeIdentifiers
 
 // MARK: - 모델
 
 /// 프린트 탭이 들고 있는 상태 전부.
 ///
 /// 서버가 진실의 원본이다. 프린터가 대기 중인지, 어떤 용지를 물릴 수 있는지, 큐에 무엇이
-/// 남아 있는지는 전부 방금 `lpstat`이 말해 준 것이고, 이 타입은 그것을 되비춘다. 로봇
-/// 화면과 같은 규칙이다.
+/// 남아 있는지는 전부 방금 `lpstat`이 말해 준 것이고, 이 타입은 그것을 되비춘다.
 @MainActor
 final class PrintModel: ObservableObject {
     struct Document: Identifiable, Sendable {
@@ -19,6 +19,7 @@ final class PrintModel: ObservableObject {
             case sending(Double)
             /// 서버 큐에 들어갔다. 아직 종이는 나오지 않았다.
             case sent(String)
+            case awaitingBacks(String)
             /// 큐에서 사라졌다 — 서버가 프린터로 다 보냈다.
             ///
             /// **종이가 나왔다는 뜻은 아니다.** CUPS가 아는 것은 자기가 데이터를 다
@@ -28,11 +29,25 @@ final class PrintModel: ObservableObject {
             /// 이름은 "인쇄 완료"가 아니다.
             case printed(String)
             case failed(String)
+            case canceled(String?)
         }
 
         let id = UUID()
         let source: URL
         var state: State = .preparing
+        var printOptions = PrintOptions()
+        var pageRange: String {
+            get { printOptions.pageRange }
+            set { printOptions.pageRange = newValue }
+        }
+        var preparationID = UUID()
+        var manualFrontJob: String?
+        var manualPrinter: String?
+        var manualReverse = true
+        var manualRotate = false
+        var manualBlankFaceUp = true
+        var submittedJobs: [String] = []
+        var submissionTokens: Set<UUID> = []
         var pageCount = 0
         var bytes = 0
         var note = ""
@@ -53,7 +68,8 @@ final class PrintModel: ObservableObject {
         /// 서버 큐에서 이 문서를 가리키는 작업 번호.
         var jobID: String? {
             switch state {
-            case .sent(let job), .printed(let job): job
+            case .sent(let job), .printed(let job), .awaitingBacks(let job): job
+            case .canceled(let job): job
             default: nil
             }
         }
@@ -61,17 +77,46 @@ final class PrintModel: ObservableObject {
         var statusText: String {
             switch state {
             case .preparing: "준비 중…"
-            case .ready: note
+            case .ready: "인쇄 준비 · " + note
+            case .awaitingBacks: "앞면을 보냈습니다 · 출력 후 종이를 다시 넣어 주세요"
             case .sending(let fraction): fraction > 0 ? "보내는 중 \(Int(fraction * 100))%" : "보내는 중"
-            case .sent(let job): "인쇄를 기다리는 중 · \(job)"
+            case .sent(let job): "서버 접수 · 상태 확인 중 · \(job)"
             case .printed(let job): "프린터로 다 보냈습니다 · \(job)"
             case .failed(let message): message
+            case .canceled: "취소됨 · 이미 나온 종이는 회수할 수 없습니다"
             }
         }
     }
 
     struct PreviewTarget: Identifiable, Equatable {
         let id: UUID
+    }
+
+    struct LargePrintConfirmation: Identifiable {
+        let id = UUID()
+        let onlyID: UUID?
+        let documentIDs: [UUID]
+        let options: [PrintOptions]
+        let printer: String
+        let message: String
+    }
+    @Published var largePrintConfirmation: LargePrintConfirmation?
+
+    static func largePrintMessage(for documents: [Document]) -> String? {
+        let large = documents.filter { ($0.composed?.contentPages ?? 0) >= 30 }
+        guard !large.isEmpty else { return nil }
+        return large.map { document in
+            let count = document.composed?.contentPages ?? 0
+            let references = document.printOptions.excludeReferences
+                ? (document.composed?.referencesSummary ?? "논문 뒷부분·참고문헌 제외 상태 확인 필요") : "전체 내용 포함 · 참고문헌·부록 포함"
+            return "\(document.source.lastPathComponent)\n최종 \(count)쪽 · \(document.printOptions.copies)부\n\(references)"
+        }.joined(separator: "\n\n") + "\n\n자동 제외와 쪽 범위를 적용한 뒤에도 PDF당 30쪽 이상입니다. 이 설정으로 인쇄할까요?"
+    }
+
+    func confirmLargePrint() {
+        guard let confirmation = largePrintConfirmation else { return }
+        largePrintConfirmation = nil
+        beginPrint(only: confirmation.onlyID, confirmation: confirmation)
     }
 
     enum Status: Equatable {
@@ -85,10 +130,24 @@ final class PrintModel: ObservableObject {
     @Published private(set) var printers: [RemotePrinter] = []
     @Published private(set) var capabilities = PrinterCapabilities()
     @Published private(set) var queue: [PrintQueueEntry] = []
+    @Published private(set) var printJobs: [PrintJobStatus] = []
+    @Published private(set) var jobsAvailable = false
+    @Published private var outputReceipts: [String: Double] = [:]
+    @Published var monitorsPrintActivity = true
     @Published private(set) var status: Status = .idle
     @Published private(set) var isSending = false
+    @Published private(set) var scheduledDocuments: Set<UUID> = []
+    @Published private(set) var cancellationRequests: Set<UUID> = []
+    @Published private(set) var cancelingJobs: Set<String> = []
+    private var transferTask: Task<PrinterLink.Reply, Error>?
+    private var transferDocument: UUID?
     /// 크게 열어 둔 미리보기. 시트 하나를 띄우는 데 쓴다.
     @Published var previewing: PreviewTarget?
+    struct ManualGuideTarget: Identifiable {
+        let id = UUID()
+        let documentID: UUID?
+    }
+    @Published var manualGuidance: ManualGuideTarget?
     /// 보낸 직후 잠깐 지켜보는 중인가. 종이가 없으면 그 사실은 **작업이 시작된 뒤에야**
     /// 서버에 나타나므로, 보내고 한 번 새로고침하는 것만으로는 알 수 없다.
     @Published private(set) var isWatching = false
@@ -103,10 +162,12 @@ final class PrintModel: ObservableObject {
     @Published var selectedPrinter: String {
         didSet {
             guard selectedPrinter != oldValue else { return }
-            UserDefaults.standard.set(selectedPrinter, forKey: Self.printerKey)
+            defaults.set(selectedPrinter, forKey: Self.printerKey)
             // 서버의 대답을 받아 적는 중에 고른 값이 바뀐 것이라면 다시 물어볼 것이 없다.
             // 그 왕복은 집 밖에서 그대로 데이터 요금이 된다.
             guard !isApplying else { return }
+            printJobs = []
+            jobsAvailable = false
             Task { await refresh() }
         }
     }
@@ -115,18 +176,10 @@ final class PrintModel: ObservableObject {
         didSet {
             guard options != oldValue else { return }
             saveOptions()
-            guard !isApplying else { return }
-            // 용지와 회전은 **쪽을 만드는 단계**에 걸린다. 사진과 글은 고른 종이·방향에
-            // 맞춰 앉힌 것이므로, 그 둘이 바뀌면 다시 앉혀야 화면이 말한 대로 나온다.
-            guard options.previewSignature != oldValue.previewSignature else { return }
-            // 용지와 회전은 쪽을 만드는 단계에 걸리므로 변환본은 다시 앉혀야 한다. 원본
-            // PDF는 다시 앉힐 것이 없지만 **조판은 다시 해야 한다** — 그래서 아래 줄은
-            // 어느 경우에도 부른다. 예전에는 변환본이 하나도 없으면(PDF만 있는 목록)
-            // 아무것도 다시 만들지 않아 미리보기가 낡은 채로 남았다.
-            if options.paper != oldValue.paper || options.rotation != oldValue.rotation {
-                reprepareConvertedDocuments()
+            if !isApplying, oldValue.sides != options.sides, options.sides == .manualDuplex {
+                showManualGuide()
             }
-            refreshPreviews(restart: true)
+
         }
     }
 
@@ -136,10 +189,13 @@ final class PrintModel: ObservableObject {
     private static let printerKey = "printSelectedPrinter"
     private static let optionsKey = "printOptions"
 
+    private let defaults: UserDefaults
+    private let transportOverride: PrintTransport.Override?
     private let store: HomeServerStore
     private var server: HomeServer
     private var refreshTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
+    private var previewGeneration = UUID()
     private var watchTask: Task<Void, Never>?
     private var sendTask: Task<Void, Never>?
     private var prepareTask: Task<Void, Never>?
@@ -156,23 +212,216 @@ final class PrintModel: ObservableObject {
     /// 여기서는 되지 않는다. 사용자가 이 열쇠를 서버에 한 번 등록해야 한다.
     let serverKey = HomeServerKey()
 
-    init(store: HomeServerStore = HomeServerStore()) {
+    init(store: HomeServerStore = HomeServerStore(), defaults: UserDefaults = .standard,
+         transportOverride: PrintTransport.Override? = nil) {
+        self.transportOverride = transportOverride
+        self.defaults = defaults
         self.store = store
         server = store.load()
         serverDraft = server
-        selectedPrinter = UserDefaults.standard.string(forKey: Self.printerKey) ?? ""
-        if let data = UserDefaults.standard.data(forKey: Self.optionsKey),
+        selectedPrinter = defaults.string(forKey: Self.printerKey) ?? ""
+        if let data = defaults.data(forKey: Self.optionsKey),
            let saved = try? JSONDecoder().decode(PrintOptions.self, from: data) {
-            options = saved
+            var defaults = saved
+            defaults.pageRange = ""
+            options = defaults
         } else {
             options = PrintOptions()
         }
+        outputReceipts = defaults.dictionary(forKey: "printOutputReceipts") as? [String: Double] ?? [:]
         Self.current = self
     }
 
+    private var defaultOptions: PrintOptions {
+        var defaults = options
+        defaults.pageRange = ""
+        return defaults
+    }
+
+    func options(for document: Document) -> PrintOptions { document.printOptions }
+
+    func setOptions(_ value: PrintOptions, for id: UUID) {
+        guard !isSending, let index = documents.firstIndex(where: { $0.id == id }),
+              !documents[index].isSent, !documents[index].isPrinted,
+              documents[index].manualFrontJob == nil else { return }
+        let old = documents[index].printOptions
+        guard old != value else { return }
+        documents[index].printOptions = value
+        if old.sides != value.sides {
+            if value.sides == .manualDuplex, manualGuidance == nil {
+                showManualGuide(for: id)
+            } else if value.sides != .manualDuplex, manualGuidance?.documentID == id {
+                manualGuidance = nil
+            }
+        }
+        if old.previewSignature != value.previewSignature {
+            discardComposed(id)
+            documents[index].composed = nil
+            documents[index].thumbnail = nil
+            documents[index].imposedSides = nil
+            documents[index].previewSignature = ""
+            if documents[index].pdf != nil { documents[index].state = .ready }
+            if old.paper != value.paper && (documents[index].isTemporary || documents[index].pdf == nil) {
+                if documents[index].isTemporary, let pdf = documents[index].pdf {
+                    try? FileManager.default.removeItem(at: pdf)
+                }
+                documents[index].pdf = nil
+                documents[index].state = .preparing
+                prepare([id])
+            }
+            refreshPreviews(restart: true)
+        } else if old.grayscale != value.grayscale {
+            // 서버로 갈 파일은 그대로다. 목록의 작은 그림만 흑백·컬러로 다시 그린다.
+            refreshThumbnail(id)
+        }
+    }
+
+    /// 만들어 둔 파일은 두고 첫 장 그림만 지금 설정의 흑백·컬러로 다시 그린다.
+    private func refreshThumbnail(_ id: UUID) {
+        guard let document = documents.first(where: { $0.id == id }), let url = document.composed?.url else { return }
+        let grayscale = document.printOptions.grayscale
+        Task { [weak self] in
+            let thumbnail = await Task.detached(priority: .utility) {
+                PrintPreviewRenderer.render(url, sheet: 0, grayscale: grayscale, maxPixel: 240)
+            }.value
+            guard let self, let index = self.documents.firstIndex(where: { $0.id == id }),
+                  self.documents[index].composed?.url == url,
+                  self.documents[index].printOptions.grayscale == grayscale else { return }
+            self.documents[index].thumbnail = thumbnail
+        }
+    }
+
+    func showManualGuide(for id: UUID? = nil) {
+        guard id == nil || documents.contains(where: { $0.id == id }) else { return }
+        manualGuidance = ManualGuideTarget(documentID: id)
+    }
+
+    func setManualFeed(for id: UUID, reverse: Bool, rotate: Bool, blankFaceUp: Bool) {
+        guard !isSending, let index = documents.firstIndex(where: { $0.id == id }) else { return }
+        documents[index].manualReverse = reverse
+        documents[index].manualRotate = rotate
+        documents[index].manualBlankFaceUp = blankFaceUp
+    }
+
+    func printJob(for document: Document) -> PrintJobStatus? {
+        guard let id = document.jobID else { return nil }
+        return printJobs.first { $0.id == id }
+    }
+
+    private func receiptKey(_ id: String) -> String {
+        let target = server.sanitised()
+        return "\(target.user)@\(target.host):\(target.sshPort)/\(id)"
+    }
+
+    func isOutputConfirmed(_ id: String) -> Bool {
+        guard let created = outputReceipts[receiptKey(id)] else { return false }
+        guard let date = printJobs.first(where: { $0.id == id })?.createdAt else { return true }
+        return created == date.timeIntervalSince1970
+    }
+
+    /// A local receipt only; never cancels, resubmits or changes the server job.
+    func confirmOutput(_ id: String) {
+        guard !documents.contains(where: { $0.manualFrontJob == id }),
+              !printJobs.contains(where: { $0.id == id && ($0.state == .canceled || $0.state == .aborted) }),
+              printJobs.contains(where: { $0.id == id }) || documents.contains(where: { $0.jobID == id }) else { return }
+        outputReceipts[receiptKey(id)] = printJobs.first(where: { $0.id == id })?.createdAt?.timeIntervalSince1970 ?? 0
+        defaults.set(outputReceipts, forKey: "printOutputReceipts")
+    }
+
+    func undoOutputConfirmation(_ id: String) {
+        outputReceipts.removeValue(forKey: receiptKey(id))
+        defaults.set(outputReceipts, forKey: "printOutputReceipts")
+    }
+
+    func isFinished(_ document: Document) -> Bool {
+        if case .canceled = document.state { return true }
+        return document.isPrinted || (document.manualFrontJob == nil && document.jobID.map(isOutputConfirmed) == true)
+    }
+
+    var currentDocuments: [Document] { documents.filter { !isFinished($0) } }
+    var activeJobs: [PrintJobStatus] { printJobs.filter { !$0.state.isTerminal && !isOutputConfirmed($0.id) } }
+    var historyJobs: [PrintJobStatus] { printJobs.filter { $0.state.isTerminal || isOutputConfirmed($0.id) } }
+
+    func progressText(for document: Document, report: PrintJobStatus) -> String {
+        if (report.sheets ?? 0) > 0 || document.imposedSides == nil { return report.progressText }
+        if let done = report.sheetsCompleted, done > 0 || report.impressionsCompleted == nil {
+            return "서버 처리 \(done)장 · 예상 전체 \(sheetCount(of: document))장"
+        }
+        return report.progressText
+    }
+
+    func statusText(for document: Document) -> String {
+        if cancellationRequests.contains(document.id), !isFinished(document) {
+            if case .failed(let message) = document.state { return message }
+            return "취소 처리 중…"
+        }
+        if scheduledDocuments.contains(document.id), document.isReady { return "전송 대기 · 앞 파일이 끝나면 보냅니다" }
+        if let id = document.jobID, isOutputConfirmed(id), document.manualFrontJob == nil { return "출력물 확인 완료 · " + id }
+        if let report = printJob(for: document) {
+            if document.manualFrontJob != nil {
+                return report.state == .completed ? "앞면 서버 처리 완료 · 실제 출력 후 재급지하세요" : "앞면 · " + report.state.title
+            }
+            if document.isSent || document.isPrinted { return report.state.title + " · " + report.id }
+        }
+        if document.isSent, jobsAvailable, !queue.contains(where: { $0.id == document.jobID }) {
+            return "현재 큐에 없음 · 완료 기록을 확인할 수 없습니다"
+        }
+        return document.statusText
+    }
+
+    func title(for job: PrintJobStatus) -> String {
+        if let document = documents.first(where: { $0.submittedJobs.contains(job.id) }) {
+            let pass = document.printOptions.sides == .manualDuplex
+                ? (document.submittedJobs.first == job.id ? " · 앞면" : " · 뒷면") : ""
+            return document.source.lastPathComponent + pass
+        }
+        return job.title.isEmpty ? job.id : PrintCommand.displayTitle(job.title)
+    }
+
+    /// Runs only while the print workspace is mounted; no idle/background polling.
+    func observePrintActivity() async {
+        if status != .checking && !isSending { await refresh() }
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            let active = !queue.isEmpty || printJobs.contains { !$0.state.isTerminal }
+                || documents.contains { $0.isSent || $0.manualFrontJob != nil }
+            if monitorsPrintActivity && (active || lastCheckedAt.map { Date().timeIntervalSince($0) >= 30 } != false) && status != .checking && !isSending {
+                await refresh()
+            }
+        }
+    }
+
+    func setPageRange(_ range: String, for id: UUID) {
+        guard let document = documents.first(where: { $0.id == id }) else { return }
+        var value = options(for: document)
+        value.pageRange = range
+        setOptions(value, for: id)
+    }
+
+    func addManualDuplexTest() {
+        guard !isSending, !documents.contains(where: { $0.manualFrontJob != nil }) else { return }
+        do {
+            let url = try ManualDuplex.calibration()
+            var value = PrintOptions()
+            value.sides = .manualDuplex
+            let document = Document(source: url, printOptions: value)
+            documents.append(document)
+            prepare([document.id])
+            showManualGuide(for: document.id)
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func applyDefaultsToAll() {
+        for document in documents {
+            var value = defaultOptions
+            value.pageRange = document.pageRange
+            setOptions(value, for: document.id)
+        }
+    }
+
     private func saveOptions() {
-        guard let data = try? JSONEncoder().encode(options) else { return }
-        UserDefaults.standard.set(data, forKey: Self.optionsKey)
+        guard let data = try? JSONEncoder().encode(defaultOptions) else { return }
+        defaults.set(data, forKey: Self.optionsKey)
     }
 
     // MARK: 서버
@@ -212,7 +461,7 @@ final class PrintModel: ObservableObject {
         printers.first { $0.name == selectedPrinter } ?? printers.first { $0.isDefault } ?? printers.first
     }
 
-    private var link: PrinterLink { PrinterLink(server: server) }
+    private var link: PrintTransport { PrintTransport(printer: PrinterLink(server: server), override: transportOverride) }
 
     /// 화면이 열릴 때와 새로고침 버튼에서만 부른다. 저절로 도는 폴링은 두지 않는다 —
     /// 밖에서 쓸 때 배경에서 계속 서버를 두드리는 것은 데이터를 쓰는 일이다.
@@ -242,7 +491,7 @@ final class PrintModel: ObservableObject {
         await task.value
     }
 
-    private func apply(_ reply: PrinterLink.Reply) {
+    func apply(_ reply: PrinterLink.Reply) {
         isApplying = true
         defer { isApplying = false }
         lastHost = reply.host
@@ -259,22 +508,34 @@ final class PrintModel: ObservableObject {
         // 상태 사유는 두 곳에서 온다. `lpstat`의 `Alerts:`와 IPP의 `printer-state-reasons`는
         // 같은 것을 말하지만 한쪽만 채워질 때가 있어 합쳐 둔다.
         let reasons = Array(Set(CUPSOutput.alerts(sections["ALERTS"] ?? "") + facts.stateReasons)).sorted()
-        printers = CUPSOutput.printers(sections["PRINTERS"] ?? "").map { printer in
+        let listed = CUPSOutput.printers(sections["PRINTERS"] ?? "")
+        // 서버는 고른 프린터, 아직 고르지 않았으면 기본 프린터 하나만 물어봤다. 그 답을 그
+        // 프린터에만 붙인다 — 예전에는 고르기 전이면 모든 프린터에 같은 경고가 붙었다.
+        let reasonsBelongTo = selectedPrinter.isEmpty ? listed.first(where: \.isDefault)?.name : selectedPrinter
+        printers = listed.map { printer in
             var printer = printer
-            if printer.name == (selectedPrinter.isEmpty ? printer.name : selectedPrinter) {
+            if printer.name == reasonsBelongTo {
                 printer.reasons = reasons
+                printer.markerNames = facts.markerNames
+                printer.markerLevels = facts.markerLevels
+                if !facts.stateMessage.isEmpty { printer.reason = facts.stateMessage }
             }
             return printer
         }
         if selectedPrinter.isEmpty || !printers.contains(where: { $0.name == selectedPrinter }) {
             selectedPrinter = printer?.name ?? ""
         }
+        let jobsOutput = sections["JOBS"] ?? ""
+        jobsAvailable = PrintJobStatus.isValidResponse(jobsOutput)
+        if jobsAvailable {
+            printJobs = PrintJobStatus.parse(jobsOutput, printer: selectedPrinter)
+        }
         // 프린터가 물릴 수 없는 용지가 설정에 남아 있으면 조용히 실패한다. 지금 고를 수 있는
         // 것으로 되돌린다.
         if !capabilities.pageSizes.contains(options.paper) {
             options.paper = capabilities.defaultPageSize
         }
-        if !capabilities.supportsDuplex, options.sides != .oneSided {
+        if !capabilities.supportsDuplex, options.sides != .oneSided, options.sides != .manualDuplex {
             options.sides = .oneSided
         }
         if !grayscaleAvailable, options.grayscale {
@@ -284,22 +545,28 @@ final class PrintModel: ObservableObject {
         markFinishedJobs()
     }
 
-    /// 큐에서 사라진 작업은 서버가 끝낸 것이다.
+    /// 명시적인 완료 응답으로만 서버 완료를 판정한다.
     ///
     /// 이것이 "출력 완료"를 말할 수 있는 유일하게 정직한 근거다. `lp`가 돌려준 작업 번호는
     /// **접수증**이지 영수증이 아니다 — 종이가 없으면 그 번호는 큐에 그대로 남아 있고,
     /// 그 상태에서 완료라고 적는 화면은 거짓말을 한다.
     private func markFinishedJobs() {
-        let waiting = Set(queue.map(\.id))
-        let blocked = printer?.isBlocked == true
         for index in documents.indices {
-            guard case .sent(let job) = documents[index].state, !waiting.contains(job) else { continue }
-            // 큐에서 사라졌는데 프린터가 문제를 알리고 있으면 끝난 것이 아니라 실패한 것이다.
-            if blocked {
-                let trouble = printer?.troubles.first(where: { $0.severity == .error })?.text ?? "프린터가 작업을 끝내지 못했습니다"
-                documents[index].state = .failed(trouble)
-            } else {
-                documents[index].state = .printed(job)
+            guard let id = documents[index].jobID,
+                  documents[index].isSent || documents[index].manualFrontJob != nil,
+                  let job = printJobs.first(where: { $0.id == id }), jobsAvailable else { continue }
+            switch job.state {
+            case .completed:
+                if documents[index].isSent { documents[index].state = .printed(id) }
+            case .canceled:
+                documents[index].manualFrontJob = nil
+                documents[index].manualPrinter = nil
+                documents[index].state = .canceled(id)
+            case .aborted:
+                documents[index].manualFrontJob = nil
+                documents[index].manualPrinter = nil
+                documents[index].state = .failed("서버 작업이 실패했습니다 · \(id)")
+            default: break
             }
         }
     }
@@ -350,48 +617,38 @@ final class PrintModel: ObservableObject {
             return
         }
         if truncated { errorMessage = "한 번에 500개까지만 받습니다. 나머지는 다시 넣어 주세요." }
-        let added = files.map { Document(source: $0) }
+        let added = files.map { Document(source: $0, printOptions: defaultOptions) }
         documents.append(contentsOf: added)
         prepare(added.map(\.id))
+        if defaultOptions.sides == .manualDuplex, manualGuidance == nil, let first = added.first {
+            showManualGuide(for: first.id)
+        }
     }
 
     private func prepare(_ ids: [UUID]) {
-        let paper = options.paper
-        let rotation = options.rotation
         prepareTask = Task { [weak self] in
             guard let model = self else { return }
             for id in ids {
                 guard !Task.isCancelled else { return }
-                guard let source = model.source(of: id) else { continue }
+                guard let index = model.documents.firstIndex(where: { $0.id == id }) else { continue }
+                let source = model.documents[index].source
+                let options = model.options(for: model.documents[index])
+                let generation = UUID()
+                model.documents[index].preparationID = generation
                 do {
-                    let prepared = try await PrintPreparation.prepare(source, paper: paper, rotation: rotation)
+                    let prepared = try await PrintPreparation.prepare(source, paper: options.paper, rotation: .none)
+                    guard let current = model.documents.first(where: { $0.id == id }), current.preparationID == generation else {
+                        if prepared.isTemporary { try? FileManager.default.removeItem(at: prepared.pdf) }
+                        continue
+                    }
                     model.finishPreparing(id, with: prepared)
                 } catch {
-                    model.failPreparing(id, message: error.localizedDescription)
+                    if model.documents.first(where: { $0.id == id })?.preparationID == generation {
+                        model.failPreparing(id, message: error.localizedDescription)
+                    }
                 }
             }
         }
-    }
-
-    /// 용지가 바뀌었다. 우리가 만든 PDF만 다시 만든다 — 원본 PDF는 손댈 것이 없다.
-    private func reprepareConvertedDocuments() {
-        let ids = documents.filter(\.isTemporary).map(\.id)
-        guard !ids.isEmpty else { return }
-        for id in ids {
-            discardComposed(id)
-            guard let index = documents.firstIndex(where: { $0.id == id }) else { continue }
-            if let pdf = documents[index].pdf { try? FileManager.default.removeItem(at: pdf) }
-            documents[index].pdf = nil
-            documents[index].previewSignature = ""
-            documents[index].thumbnail = nil
-            documents[index].imposedSides = nil
-            documents[index].state = .preparing
-        }
-        prepare(ids)
-    }
-
-    private func source(of id: UUID) -> URL? {
-        documents.first { $0.id == id }?.source
     }
 
     private func finishPreparing(_ id: UUID, with prepared: PreparedPrintDocument) {
@@ -401,7 +658,7 @@ final class PrintModel: ObservableObject {
         documents[index].bytes = prepared.bytes
         documents[index].note = prepared.note
         documents[index].isTemporary = prepared.isTemporary
-        documents[index].state = .ready
+        if case .canceled = documents[index].state {} else { documents[index].state = .ready }
         refreshPreviews()
     }
 
@@ -425,39 +682,60 @@ final class PrintModel: ObservableObject {
             previewTask = nil
         }
         guard previewTask == nil else { return }
+        let generation = UUID()
+        previewGeneration = generation
         previewTask = Task { [weak self] in
             guard let model = self else { return }
             while !Task.isCancelled {
-                let signature = model.options.previewSignature
-                let options = model.options
                 guard let stale = model.documents.first(where: {
-                    $0.pdf != nil && $0.previewSignature != signature
+                    $0.pdf != nil && $0.previewSignature != model.options(for: $0).previewSignature
                 }) else { break }
+                let options = model.options(for: stale)
+                let signature = options.previewSignature
                 let id = stale.id
                 guard let pdf = stale.pdf else { break }
                 model.discardComposed(id)
                 let composed: PrintComposition.Composed
                 do {
-                    composed = try await Task.detached(priority: .userInitiated) {
+                    // Detached work does not hear this task's cancellation on its
+                    // own; without the handler every superseded keystroke kept
+                    // composing the whole document to the end.
+                    let work = Task.detached(priority: .userInitiated) {
                         try PrintComposition.compose(pdf, options: options)
-                    }.value
+                    }
+                    composed = try await withTaskCancellationHandler {
+                        try await work.value
+                    } onCancel: {
+                        work.cancel()
+                    }
                 } catch {
+                    guard !Task.isCancelled else { break }
                     // 실패한 문서에도 표를 남긴다. 남기지 않으면 이 고리가 같은 문서를
                     // 영원히 다시 시도한다.
                     model.finishPreview(id, composed: nil, signature: signature, thumbnail: nil)
                     model.failPreparing(id, message: error.localizedDescription)
                     continue
                 }
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled else {
+                    if composed.isTemporary { try? FileManager.default.removeItem(at: composed.url) }
+                    break
+                }
                 let url = composed.url
                 let grayscale = options.grayscale
                 let thumbnail = await Task.detached(priority: .utility) {
                     PrintPreviewRenderer.render(url, sheet: 0, grayscale: grayscale, maxPixel: 240)
                 }.value
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled else {
+                    if composed.isTemporary { try? FileManager.default.removeItem(at: composed.url) }
+                    break
+                }
                 model.finishPreview(id, composed: composed, signature: signature, thumbnail: thumbnail)
+                // 그리는 사이에 흑백을 바꿨다면 그림만 다시 그린다.
+                if model.documents.first(where: { $0.id == id })?.printOptions.grayscale != grayscale {
+                    model.refreshThumbnail(id)
+                }
             }
-            model.previewTask = nil
+            if model.previewGeneration == generation { model.previewTask = nil }
         }
     }
 
@@ -475,7 +753,11 @@ final class PrintModel: ObservableObject {
     private static let opensPreviewOnLaunch = CommandLine.arguments.contains("--print-open-preview")
 
     private func finishPreview(_ id: UUID, composed: PrintComposition.Composed?, signature: String, thumbnail: CGImage?) {
-        guard let index = documents.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = documents.firstIndex(where: { $0.id == id }),
+              options(for: documents[index]).previewSignature == signature else {
+            if let composed, composed.isTemporary { try? FileManager.default.removeItem(at: composed.url) }
+            return
+        }
         documents[index].composed = composed
         documents[index].previewSignature = signature
         documents[index].thumbnail = thumbnail
@@ -491,7 +773,7 @@ final class PrintModel: ObservableObject {
     func previewImage(for id: UUID, sheet index: Int, maxPixel: CGFloat) async -> CGImage? {
         guard let document = documents.first(where: { $0.id == id }),
               let url = document.composed?.url else { return nil }
-        let grayscale = options.grayscale
+        let grayscale = options(for: document).grayscale
         return await Task.detached(priority: .userInitiated) {
             PrintPreviewRenderer.render(url, sheet: index, grayscale: grayscale, maxPixel: maxPixel)
         }.value
@@ -499,33 +781,25 @@ final class PrintModel: ObservableObject {
 
     // MARK: 끝난 것
 
-    var hasFinished: Bool { documents.contains { $0.isPrinted } }
+    var hasFinished: Bool { documents.contains { isFinished($0) } }
 
     /// 다 나온 것만 목록에서 뺀다. 실패한 것은 남는다 — 무엇이 안 됐는지 보여야 하고,
     /// 범위를 고쳐 다시 보낼 수도 있어야 한다.
     func clearFinished() {
-        for document in documents where document.isPrinted {
+        for document in documents where isFinished(document) {
             if let composed = document.composed, composed.isTemporary {
                 try? FileManager.default.removeItem(at: composed.url)
             }
             if document.isTemporary, let pdf = document.pdf { try? FileManager.default.removeItem(at: pdf) }
         }
-        documents.removeAll { $0.isPrinted }
-    }
-
-    /// 끝난 사실을 화면 맨 위에서 한 줄로. 문서 목록까지 내려다보지 않아도 알 수 있어야 한다.
-    var finishedSummary: String? {
-        let printed = documents.filter(\.isPrinted).count
-        let waiting = documents.filter(\.isSent).count
-        guard printed > 0 else { return nil }
-        if waiting > 0 { return "\(printed)개를 프린터로 보냈습니다 · \(waiting)개는 큐에서 기다리는 중" }
-        return printed == 1 ? "프린터로 다 보냈습니다" : "\(printed)개 모두 프린터로 보냈습니다"
+        let finished = Set(documents.filter { isFinished($0) }.map(\.id))
+        documents.removeAll { finished.contains($0.id) }
     }
 
     /// 이 문서가 실제로 낼 종이 수. 미리보기를 만들어 두었으면 짐작이 아니라 사실이다.
     func sheetCount(of document: Document) -> Int {
-        if let sides = document.imposedSides { return options.sheets(forImposedSides: sides) }
-        return options.sheets(forPages: document.pageCount)
+        if let sides = document.imposedSides { return options(for: document).sheets(forImposedSides: sides) }
+        return options(for: document).sheets(forPages: PrintComposition.selectedPages(count: document.pageCount, range: document.pageRange).count)
     }
 
     private func failPreparing(_ id: UUID, message: String) {
@@ -534,13 +808,17 @@ final class PrintModel: ObservableObject {
     }
 
     func remove(_ document: Document) {
+        guard !isSending else { return }
         discardComposed(document.id)
         if document.isTemporary, let pdf = document.pdf { try? FileManager.default.removeItem(at: pdf) }
         if previewing?.id == document.id { previewing = nil }
+        if manualGuidance?.documentID == document.id { manualGuidance = nil }
         documents.removeAll { $0.id == document.id }
     }
 
     func clear() {
+        guard !isSending else { return }
+        manualGuidance = nil
         previewing = nil
         for document in documents {
             if let composed = document.composed, composed.isTemporary {
@@ -570,30 +848,75 @@ final class PrintModel: ObservableObject {
     /// 보낼 준비가 끝난 것만. 미리보기를 아직 만드는 중이면 아직 보낼 수 없다 — 그때
     /// 보내면 화면이 보여 준 것과 다른 것이 나간다.
     var isPreparingPreviews: Bool {
-        documents.contains { $0.isReady && $0.previewSignature != options.previewSignature }
+        documents.contains { $0.isReady && $0.previewSignature != options(for: $0).previewSignature }
+    }
+
+    func validationMessage(for document: Document) -> String? {
+        let value = document.printOptions
+        if !PrintOptions.isValidRange(value.pageRange) { return "쪽 범위를 확인하세요." }
+        if !capabilities.pageSizes.contains(value.paper) { return "이 프린터가 지원하는 용지를 고르세요." }
+        if value.grayscale && !capabilities.supportsMonochrome { return "이 프린터의 흑백 지원을 확인할 수 없습니다." }
+        if value.sides != .oneSided && value.sides != .manualDuplex && !capabilities.supportsDuplex {
+            return "자동 양면을 지원하지 않습니다. 단면 또는 수동 양면을 고르세요."
+        }
+        return nil
     }
 
     var canPrint: Bool {
         !isSending && !isPreparingPreviews && !readyDocuments.isEmpty && status == .ready
-            && PrintOptions.isValidRange(options.pageRange)
+            && !documents.contains { $0.manualFrontJob != nil }
+            && readyDocuments.allSatisfy { validationMessage(for: $0) == nil && $0.composed != nil }
     }
 
-    func printAll() {
-        guard canPrint else { return }
-        let documents = readyDocuments
-        let options = options
+    func canPrintDocument(_ document: Document) -> Bool {
+        !isSending && status == .ready && document.isReady && document.composed != nil
+            && document.previewSignature == document.printOptions.previewSignature
+            && validationMessage(for: document) == nil
+            && !documents.contains { $0.manualFrontJob != nil }
+    }
+
+    func printAll(only id: UUID? = nil) {
+        beginPrint(only: id, confirmation: nil)
+    }
+
+    private func beginPrint(only id: UUID?, confirmation: LargePrintConfirmation?) {
+        let ready: [Document]
+        if let id {
+            guard let document = documents.first(where: { $0.id == id }), canPrintDocument(document) else { return }
+            ready = [document]
+        } else {
+            guard canPrint else { return }
+            ready = readyDocuments
+        }
+        let manualIndex = ready.firstIndex { $0.printOptions.sides == .manualDuplex }
+        let documents = manualIndex.map { Array(ready.prefix($0 == 0 ? 1 : $0)) } ?? ready
+        let matchesConfirmation = confirmation.map {
+            $0.documentIDs == documents.map(\.id) && $0.options == documents.map(\.printOptions)
+                && $0.printer == selectedPrinter
+        } ?? false
+        if let message = Self.largePrintMessage(for: documents), !matchesConfirmation {
+            largePrintConfirmation = LargePrintConfirmation(onlyID: id, documentIDs: documents.map(\.id),
+                options: documents.map(\.printOptions), printer: selectedPrinter, message: message)
+            return
+        }
         let printerName = selectedPrinter
         let grayscale = grayscaleAvailable
         let link = link
         // 보내기 전의 큐. 중간에 끊겼을 때 **우리가 만든** 잘린 작업만 골라내는 기준이 된다.
-        let queueBefore = Set(queue.map(\.id))
         isSending = true
+        scheduledDocuments = Set(documents.map(\.id))
+        cancellationRequests.subtract(scheduledDocuments)
         sendTask = Task { [weak self] in
             guard let model = self else { return }
-            var interrupted = false
+            defer { model.scheduledDocuments = [] }
             for document in documents {
                 guard !Task.isCancelled else { break }
                 let id = document.id
+                guard !model.cancellationRequests.contains(id) else { continue }
+                let token = UUID()
+                if let index = model.documents.firstIndex(where: { $0.id == id }) {
+                    model.documents[index].submissionTokens.insert(token)
+                }
                 model.mark(id, .sending(0))
                 do {
                     // 미리보기가 그린 바로 그 파일을 보낸다. 다른 파일을 보내는 순간
@@ -601,46 +924,190 @@ final class PrintModel: ObservableObject {
                     guard let composed = document.composed else {
                         throw AgentError.processFailed("미리보기를 아직 만들지 못했습니다.")
                     }
+                    var documentOptions = document.printOptions
+                    let manual = documentOptions.sides == .manualDuplex
+                    let copies = documentOptions.copies
+                    let pass = manual ? try await Task.detached(priority: .userInitiated) {
+                        try ManualDuplex.compose(composed.url, copies: copies, backs: false, reverse: false, rotate: false)
+                    }.value : nil
+                    defer { if let pass { try? FileManager.default.removeItem(at: pass) } }
+                    try Task.checkCancellation()
+                    if model.cancellationRequests.contains(id) { throw CancellationError() }
+                    if manual { documentOptions.copies = 1; documentOptions.sides = .oneSided }
                     let command = PrintCommand.send(
-                        options: options, printer: printerName,
-                        title: PrintCommand.title(for: document.source.lastPathComponent),
-                        grayscaleAvailable: grayscale, composedLocally: composed.appliedLocally
+                        options: documentOptions, printer: printerName,
+                        title: PrintCommand.title(for: document.source.lastPathComponent, token: token),
+                        grayscaleAvailable: grayscale, composedLocally: manual || composed.appliedLocally
                     )
-                    let reply = try await link.run(command, sending: composed.url, timeout: 300) { [weak model] fraction in
-                        Task { @MainActor in model?.mark(id, .sending(fraction)) }
+                    let reply = try await model.transmit(id, link: link, command: command, file: pass ?? composed.url) { [weak model] fraction in
+                        Task { @MainActor in
+                            guard let model, let current = model.documents.first(where: { $0.id == id }),
+                                  case .sending = current.state else { return }
+                            model.mark(id, .sending(fraction))
+                        }
                     }
                     let job = CUPSOutput.jobID(reply.output) ?? "접수됨"
-                    model.mark(id, .sent(job), host: reply.host)
+                    if let index = model.documents.firstIndex(where: { $0.id == id }) {
+                        model.documents[index].submittedJobs.append(job)
+                    }
+                    if model.cancellationRequests.contains(id) || Task.isCancelled {
+                        model.mark(id, .sent(job), host: reply.host)
+                        await Task { await model.cancelJob(job) }.value
+                        continue
+                    }
+                    if manual {
+                        if let index = model.documents.firstIndex(where: { $0.id == id }) {
+                            model.documents[index].manualFrontJob = job
+                            model.documents[index].manualPrinter = printerName
+                        }
+                        model.mark(id, .awaitingBacks(job), host: reply.host)
+                    } else {
+                        model.mark(id, .sent(job), host: reply.host)
+                    }
                 } catch is CancellationError {
-                    interrupted = true
-                    model.mark(id, .failed("중단했습니다."))
+                    model.mark(id, .canceled(nil))
+                    await Task { await model.cancelOrphanJobs(tokens: [token], printer: printerName) }.value
                 } catch {
-                    model.mark(id, .failed(error.localizedDescription))
+                    if model.cancellationRequests.contains(id) || Task.isCancelled {
+                        model.mark(id, .canceled(nil))
+                        await Task { await model.cancelOrphanJobs(tokens: [token], printer: printerName) }.value
+                    } else {
+                        model.mark(id, .failed(error.localizedDescription))
+                    }
                 }
             }
-            // 올리는 도중에 끊으면 원격 `lp`는 **거기까지 받은 것**을 한 작업으로 만든다.
-            // 그대로 두면 종이를 채우는 순간 잘린 문서가 인쇄된다. 우리가 만든 것만 지운다.
-            if interrupted { await model.cancelOrphanJobs(knownBefore: queueBefore) }
             await model.finishSending()
         }
     }
 
-    /// 보내기 전에는 없었고, 우리가 번호를 받아 두지도 않은 작업 = 끊긴 전송이 남긴 것.
-    private func cancelOrphanJobs(knownBefore: Set<String>) async {
-        let claimed = Set(documents.compactMap(\.jobID))
+    /// An interrupted upload may leave a partial CUPS job. Match our random
+    /// submission token, never infer ownership from jobs appearing in a queue diff.
+    private func cancelOrphanJobs(tokens: Set<UUID>, printer: String) async {
         let link = link
-        guard let reply = try? await link.run("lpstat -o 2>&1", timeout: 20) else { return }
-        let orphans = CUPSOutput.queue(reply.output)
-            .map(\.id)
-            .filter { !knownBefore.contains($0) && !claimed.contains($0) }
-        guard !orphans.isEmpty else { return }
-        let command = orphans.map { PrintCommand.cancel($0) }.joined(separator: "; ")
-        _ = try? await link.run(command, timeout: 25)
-        errorMessage = "중단했습니다. 올리다 만 작업 \(orphans.count)건을 서버 큐에서 지웠습니다."
+        do {
+            let reply = try await link.run(PrintCommand.inspect(printer: printer), timeout: 25)
+            let output = Self.split(reply.output)["JOBS"] ?? ""
+            guard PrintJobStatus.isValidResponse(output) else { throw PrintError.commandFailed("작업 조회 실패") }
+            let jobs = PrintJobStatus.parse(output, printer: printer).filter {
+                !$0.state.isTerminal && PrintCommand.owns($0, tokens: tokens)
+            }
+            for job in jobs {
+                _ = try await link.run(PrintCommand.cancel(job.id), timeout: 20, mutating: true)
+                if let index = documents.firstIndex(where: { PrintCommand.owns(job, tokens: $0.submissionTokens) }) {
+                    documents[index].submittedJobs.append(job.id)
+                    documents[index].state = .canceled(job.id)
+                }
+            }
+        } catch {
+            for index in documents.indices where !documents[index].submissionTokens.isDisjoint(with: tokens) {
+                documents[index].state = .failed("전송 중단 · 서버 취소 여부 확인 필요 · 출력 현황을 확인하세요")
+            }
+            errorMessage = "전송을 중단했지만 서버에 일부 접수됐는지 확인하지 못했습니다. 출력 현황에서 확인해 주세요. " + error.localizedDescription
+        }
+    }
+
+    private func transmit(_ id: UUID, link: PrintTransport, command: String, file: URL,
+                          progress: @escaping @Sendable (Double) -> Void) async throws -> PrinterLink.Reply {
+        let task = Task { try await link.run(command, sending: file, timeout: 300, progress: progress) }
+        transferDocument = id
+        transferTask = task
+        defer { transferDocument = nil; transferTask = nil }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: { task.cancel() }
+    }
+
+    func cancelDocument(_ id: UUID) {
+        guard let document = documents.first(where: { $0.id == id }), !isFinished(document) else { return }
+        if let job = document.jobID {
+            cancel(PrintQueueEntry(id: job, owner: "", bytes: 0, submitted: ""))
+        } else {
+            cancellationRequests.insert(id)
+            if transferDocument == id { transferTask?.cancel() }
+            if case .sending = document.state {
+                // The send loop will reconcile a possible receipt before marking canceled.
+            } else {
+                mark(id, .canceled(nil))
+            }
+        }
+    }
+
+    func canPrintBacks(_ document: Document) -> Bool {
+        guard case .awaitingBacks(let job) = document.state else { return false }
+        if jobsAvailable, let report = printJobs.first(where: { $0.id == job }), report.state != .completed { return false }
+        return !isSending && status == .ready && !queue.contains { $0.id == job }
+            && document.manualPrinter == selectedPrinter && printer?.isBlocked == false
+    }
+
+    func printBacks(_ id: UUID, reverse: Bool, rotate: Bool) {
+        guard let document = documents.first(where: { $0.id == id }), canPrintBacks(document),
+              let composed = document.composed else { return }
+        let link = link
+        let printerName = selectedPrinter
+        let grayscale = grayscaleAvailable
+        isSending = true
+        scheduledDocuments = [id]
+        cancellationRequests.remove(id)
+        let token = UUID()
+        if let index = documents.firstIndex(where: { $0.id == id }) { documents[index].submissionTokens.insert(token) }
+        mark(id, .sending(0))
+        sendTask = Task { [weak self] in
+            guard let model = self else { return }
+            defer { model.scheduledDocuments = [] }
+            do {
+                let pass = try await Task.detached(priority: .userInitiated) {
+                    try ManualDuplex.compose(composed.url, copies: document.printOptions.copies,
+                                             backs: true, reverse: reverse, rotate: rotate)
+                }.value
+                defer { try? FileManager.default.removeItem(at: pass) }
+                try Task.checkCancellation()
+                if model.cancellationRequests.contains(id) { throw CancellationError() }
+                var options = document.printOptions
+                options.copies = 1
+                options.sides = .oneSided
+                let command = PrintCommand.send(options: options, printer: printerName,
+                    title: PrintCommand.title(for: document.source.lastPathComponent + " (뒷면)", token: token),
+                    grayscaleAvailable: grayscale, composedLocally: true)
+                let reply = try await model.transmit(id, link: link, command: command, file: pass) { [weak model] fraction in
+                    Task { @MainActor in
+                        guard let model, let current = model.documents.first(where: { $0.id == id }),
+                              case .sending = current.state else { return }
+                        model.mark(id, .sending(fraction))
+                    }
+                }
+                if let index = model.documents.firstIndex(where: { $0.id == id }) {
+                    model.documents[index].manualFrontJob = nil
+                    if let job = CUPSOutput.jobID(reply.output) { model.documents[index].submittedJobs.append(job) }
+                }
+                let job = CUPSOutput.jobID(reply.output) ?? "접수됨"
+                model.mark(id, .sent(job), host: reply.host)
+                if model.cancellationRequests.contains(id) || Task.isCancelled {
+                    await Task { await model.cancelJob(job) }.value
+                }
+            } catch {
+                if model.cancellationRequests.contains(id) || Task.isCancelled {
+                    if let index = model.documents.firstIndex(where: { $0.id == id }) {
+                        model.documents[index].manualFrontJob = nil
+                        model.documents[index].manualPrinter = nil
+                    }
+                    model.mark(id, .canceled(nil))
+                    await Task { await model.cancelOrphanJobs(tokens: [token], printer: printerName) }.value
+                } else {
+                    // A failed submission may have reached CUPS. Do not silently retry backs.
+                    model.mark(id, .awaitingBacks(document.manualFrontJob ?? "접수됨"))
+                    model.errorMessage = "뒷면 전송을 확인하지 못했습니다. 프린터와 서버 큐를 확인한 뒤 다시 시도하세요. 중복 인쇄에 주의하세요. " + error.localizedDescription
+                }
+            }
+            model.isSending = false
+            await model.refresh()
+            model.watchAfterSending()
+        }
     }
 
     func stop() {
+        for id in scheduledDocuments { cancelDocument(id) }
         sendTask?.cancel()
+        transferTask?.cancel()
     }
 
     private func mark(_ id: UUID, _ state: Document.State, host: String = "") {
@@ -662,7 +1129,7 @@ final class PrintModel: ObservableObject {
     /// `media-empty`가 나타난다. 그래서 보낸 뒤 30초 동안 몇 번 더 물어본다. 배경에서
     /// 상시로 도는 폴링이 아니라, 방금 시작한 일이 어떻게 되는지 보는 것이다.
     private func watchAfterSending() {
-        guard documents.contains(where: \.isSent) else { return }
+        guard documents.contains(where: { $0.isSent || $0.manualFrontJob != nil }) else { return }
         watchTask?.cancel()
         isWatching = true
         watchTask = Task { [weak self] in
@@ -689,7 +1156,7 @@ final class PrintModel: ObservableObject {
         let link = link
         Task { [weak self] in
             do {
-                _ = try await link.run(PrintCommand.enable(printer: name), timeout: 20)
+                _ = try await link.run(PrintCommand.enable(printer: name), timeout: 20, mutating: true)
             } catch {
                 self?.errorMessage = error.localizedDescription
             }
@@ -698,15 +1165,19 @@ final class PrintModel: ObservableObject {
     }
 
     func cancel(_ entry: PrintQueueEntry) {
-        let link = link
-        Task { [weak self] in
-            do {
-                _ = try await link.run(PrintCommand.cancel(entry.id), timeout: 20)
-            } catch {
-                await MainActor.run { self?.errorMessage = error.localizedDescription }
-            }
-            await self?.refresh()
+        Task { await cancelJob(entry.id) }
+    }
+
+    private func cancelJob(_ id: String) async {
+        guard !cancelingJobs.contains(id) else { return }
+        cancelingJobs.insert(id)
+        defer { cancelingJobs.remove(id) }
+        do {
+            _ = try await link.run(PrintCommand.cancel(id), timeout: 20, mutating: true)
+        } catch {
+            errorMessage = "취소를 확인하지 못했습니다 · \(id) · " + error.localizedDescription
         }
+        await refresh()
     }
 
     /// 종이 한 장으로 길이 열려 있는지 확인한다. 버튼 한 번이 곧 실행이다.
@@ -803,25 +1274,28 @@ private struct PrintWorkspace: View {
 
     var body: some View {
         WorkspaceScreen(title: AppSection.print.title, subtitle: AppSection.print.subtitle) {
-            ToolDropWell(
-                symbol: "printer",
-                hint: PrintPreparation.dropHint,
-                busyHint: "보내는 중입니다 · 끝나거나 중단한 뒤에 넣어 주세요",
-                isBusy: model.isSending,
-                onURLs: { model.add($0) }
-            )
-            QuickFolderBar(disabled: model.isSending, choose: choose)
             PrinterStatusPanel(model: model, openSettings: openSettings)
-            // 한 번 알아낸 뒤에는 계속 보여 준다. `status == .ready`로 걸어 두었더니
-            // 새로고침할 때마다(`.checking`) 설정 패널이 통째로 사라졌다 — 보낸 뒤
-            // 지켜보는 30초 동안 다섯 번 그런다.
-            if !model.printers.isEmpty { PrintOptionsPanel(model: model) }
             PrintDocumentList(model: model)
-            PrintQueuePanel(model: model)
+            PrintActivityPanel(model: model, history: false)
+            if !model.printers.isEmpty { PrintOptionsPanel(model: model) }
+            PrintActivityPanel(model: model, history: true)
         }
-        .task { if model.status == .idle { await model.refresh() } }
+        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+            guard !model.isSending else { return false }
+            Task { @MainActor in
+                let urls = await collectDroppedURLs(providers)
+                guard !model.isSending else { return }
+                model.add(urls)
+            }
+            return true
+        }
+        .filePasteTarget(isEnabled: !model.isSending, onURLs: { model.add($0) })
+        .task { await model.observePrintActivity() }
         .sheet(item: $model.previewing) { target in
             PrintPreviewSheet(model: model, documentID: target.id)
+        }
+        .sheet(item: $model.manualGuidance) { target in
+            ManualDuplexGuideSheet(model: model, documentID: target.documentID)
         }
         .alert("프린트", isPresented: Binding(
             get: { model.errorMessage != nil },
@@ -830,6 +1304,15 @@ private struct PrintWorkspace: View {
             Button("확인") { model.errorMessage = nil }
         } message: {
             Text(model.errorMessage ?? "")
+        }
+        .confirmationDialog("30쪽 이상 인쇄 확인", isPresented: Binding(
+            get: { model.largePrintConfirmation != nil },
+            set: { if !$0 { model.largePrintConfirmation = nil } }
+        ), titleVisibility: .visible) {
+            Button("이 설정으로 인쇄") { model.confirmLargePrint() }
+            Button("취소", role: .cancel) { model.largePrintConfirmation = nil }
+        } message: {
+            Text(model.largePrintConfirmation?.message ?? "")
         }
         .toolbar {
             ToolbarItem {
@@ -849,18 +1332,18 @@ private struct PrintWorkspace: View {
             ToolbarItem { PhotosPrintButton(model: model) }
             ToolbarSpacer(.flexible)
             ToolbarItem {
-                Button("파일 선택…", systemImage: "folder") { choose(nil) }
+                FileSelectionMenu(choose: choose)
                     .disabled(model.isSending)
                     .help("인쇄할 파일이나 폴더를 고릅니다")
             }
             ToolbarItem {
                 if model.isSending {
-                    Button("중단", systemImage: "stop.fill") { model.stop() }
+                    Button("이번 출력 취소", systemImage: "stop.fill") { model.stop() }
                         .tint(.red)
                         .toolbarKeepsTitle()
-                        .help("남은 문서 보내기를 중단합니다")
+                        .help("이번에 보낸 작업과 남은 파일 전송을 취소합니다. 이미 나온 종이는 회수할 수 없습니다")
                 } else {
-                    Button("인쇄", systemImage: "printer.fill") { model.printAll() }
+                    Button(model.readyDocuments.first?.printOptions.sides == .manualDuplex ? "앞면 인쇄 · 파일 1개" : "인쇄 · \(model.readyDocuments.count)개", systemImage: "printer.fill") { model.printAll() }
                         .buttonStyle(.glassProminent)
                         .tint(.snuBlue)
                         .disabled(!model.canPrint)
@@ -947,7 +1430,31 @@ private struct PrinterStatusPanel: View {
             ForEach(model.printer?.troubles ?? []) { trouble in
                 Label(trouble.text, systemImage: trouble.severity.symbol)
                     .font(.callout)
-                    .foregroundStyle(trouble.severity == .error ? Color.orange : .secondary)
+                    .foregroundStyle(trouble.severity == .report ? Color.secondary : .orange)
+                    .help(trouble.keyword)
+            }
+
+            if let printer = model.printer {
+                VStack(alignment: .leading, spacing: Spacing.xs) {
+                    if printer.markerLevels.isEmpty {
+                        Label("토너 상태 확인 불가 · 서버가 소모품 정보를 제공하지 않습니다", systemImage: "questionmark.circle")
+                        Text("본체에 표시된 토너 교체 경고가 앱에 전달되지 않을 수 있습니다.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(printer.markerLevels.enumerated()), id: \.offset) { index, level in
+                            let name = printer.markerNames.indices.contains(index) ? printer.markerNames[index] : "소모품 \(index + 1)"
+                            Text("\(name): \(level >= 0 ? "\(level)%" : "잔량 확인 불가")")
+                        }
+                    }
+                    if printer.troubles.isEmpty {
+                        Text("서버가 보고한 경고 없음 · 본체의 정상 상태를 보장하지 않습니다")
+                            .foregroundStyle(.secondary)
+                    }
+                    if let checked = model.lastCheckedAt {
+                        Text("마지막 조회: \(checked.formatted(date: .omitted, time: .standard)) · 이 탭에서 30초마다 갱신")
+                            .foregroundStyle(.secondary)
+                    }
+                }.font(.caption).textSelection(.enabled)
             }
 
             if model.printers.count > 1 {
@@ -998,11 +1505,10 @@ private struct PrinterStatusPanel: View {
     private var headline: String {
         switch model.status {
         case .idle: return "아직 확인하지 않았습니다"
-        case .checking: return "집 서버에 물어보는 중…"
+        case .checking: return model.printer.map { "\($0.displayName) · 상태 갱신 중" } ?? "프린터 확인 중…"
         case .ready:
             guard let printer = model.printer else { return "프린터가 없습니다" }
-            if let finished = model.finishedSummary { return finished }
-            return "\(printer.displayName) · \(printer.state.title)"
+            return "\(printer.displayName) · 서버 \(printer.state.title)"
         case .failed: return "프린터에 닿지 못했습니다"
         }
     }
@@ -1014,11 +1520,6 @@ private struct PrinterStatusPanel: View {
         case .ready:
             var lines: [String] = []
             if model.isWatching { lines.append("보낸 작업이 큐에서 빠지는지 지켜보는 중입니다.") }
-            // 이 프린터는 종이가 없다는 것을 서버에 알려 주지 않는다. 그것을 말하지 않으면
-            // 사람은 "다 보냈습니다"를 "종이가 나왔습니다"로 읽는다.
-            if model.hasFinished, model.printer?.troubles.isEmpty == true {
-                lines.append("서버가 프린터로 다 넘겼다는 뜻입니다. 종이가 실제로 나왔는지는 프린터만 압니다 — 트레이가 비어 있으면 프린터가 데이터를 물고 기다립니다.")
-            }
             if let reason = model.printer?.reason, !reason.isEmpty, model.printer?.troubles.isEmpty == true {
                 lines.append(reason)
             }
@@ -1033,96 +1534,62 @@ private struct PrinterStatusPanel: View {
 
 private struct PrintOptionsPanel: View {
     @ObservedObject var model: PrintModel
-
-    private var rangeIsValid: Bool { PrintOptions.isValidRange(model.options.pageRange) }
-
     var body: some View {
-        ToolSettingsPanel(explanation: explanation) {
-            HStack(spacing: Spacing.l) {
-                LabeledContent("매수") {
-                    Stepper(value: $model.options.copies, in: 1...99) {
-                        Text("\(model.options.copies)부").monospacedDigit()
-                    }
-                    .fixedSize()
+        VStack(alignment: .leading, spacing: Spacing.m) {
+            DisclosureGroup("새 파일의 기본 인쇄 설정") {
+                PrintOptionFields(options: $model.options, capabilities: model.capabilities)
+                    .padding(.top, Spacing.s)
+                HStack {
+                    Text("새로 추가하는 파일에 적용됩니다. 기존 파일은 각 항목에서 바꿀 수 있습니다.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("대기 파일에 모두 적용") { model.applyDefaultsToAll() }
+                        .help("파일별 쪽 범위는 유지하고 나머지 설정을 덮어씁니다")
                 }
-                .fixedSize()
-
-                Picker("용지", selection: $model.options.paper) {
-                    ForEach(model.capabilities.pageSizes, id: \.self) { size in
-                        Text(PaperGeometry.title(for: size)).tag(size)
-                    }
-                }
-                .frame(maxWidth: 220)
-
-                Picker("모아찍기", selection: $model.options.numberUp) {
-                    Text("한 쪽에 1장").tag(1)
-                    Text("2장").tag(2)
-                    Text("4장").tag(4)
-                    Text("6장").tag(6)
-                    Text("9장").tag(9)
-                }
-                .frame(maxWidth: 200)
-
-                Picker("회전", selection: $model.options.rotation) {
-                    ForEach(PrintOptions.Rotation.allCases) { Text($0.title).tag($0) }
-                }
-                .frame(maxWidth: 200)
-                .help("가로로 긴 슬라이드를 세로 종이에 채울 때 90°를 고르세요. 미리보기가 돌아간 모습으로 바뀝니다")
-                Spacer()
             }
-
-            HStack(spacing: Spacing.l) {
-                Picker("인쇄 면", selection: $model.options.sides) {
-                    ForEach(PrintOptions.Sides.allCases) { Text($0.title).tag($0) }
-                }
-                .frame(maxWidth: 300)
-                .disabled(!model.capabilities.supportsDuplex)
-                .opacity(model.capabilities.supportsDuplex ? 1 : 0.4)
-                .help(model.capabilities.supportsDuplex ? "" : "이 프린터에는 양면 장치가 달려 있지 않습니다")
-
-                Toggle("흑백으로 보내기", isOn: $model.options.grayscale)
-                    .disabled(!model.grayscaleAvailable)
-                    .help("컬러 토너를 쓰지 않습니다. 미리보기도 함께 흑백으로 바뀝니다")
-                Toggle("용지에 맞추기", isOn: $model.options.fitToPage)
-                Spacer()
-            }
-
-            HStack(spacing: Spacing.s) {
-                Text("쪽 범위").font(.callout)
-                TextField("전체", text: $model.options.pageRange)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 160)
-                if !rangeIsValid {
-                    Label("1-4, 8 처럼 적어 주세요", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-                Spacer()
+            DisclosureGroup("수동 양면 도움말 · 방향 시험") {
+                Button("방향 시험 파일 추가 · 종이 2장") { model.addManualDuplexTest() }
+                    .disabled(model.documents.contains { $0.manualFrontJob != nil })
+                Text("수동 양면은 앞면 출력 후 종이를 다시 넣어 진행합니다.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .disabled(model.isSending)
+        .padding(Spacing.l).glassPanel().disabled(model.isSending)
     }
+}
 
-    private var explanation: String {
-        var lines: [String] = []
-        if model.isPreparingPreviews {
-            lines.append("미리보기를 다시 만드는 중입니다.")
-        } else if model.totalPages > 0 {
-            // `Text(변수)`는 `**`를 굵게 만들지 않는다 — 문자열 리터럴일 때만 마크다운으로
-            // 읽힌다. 화면에 별표가 그대로 찍혀 있었다. 각 줄은 마침표로 끝난다. 끝맺지
-            // 않으면 다음 문장과 이어 붙어 한 문장처럼 읽힌다.
-            lines.append("문서 \(model.readyDocuments.count)개 · \(model.totalPages)쪽 → 종이 \(model.totalSheets)장 · 보낼 용량 \(PrintPreparation.byteText(model.totalBytes))입니다.")
+private struct PrintOptionFields: View {
+    @Binding var options: PrintOptions
+    let capabilities: PrinterCapabilities
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), alignment: .leading)], alignment: .leading, spacing: Spacing.m) {
+            Stepper("부수 \(options.copies)부", value: $options.copies, in: 1...99)
+            Picker("용지", selection: $options.paper) {
+                ForEach(Array(Set(capabilities.pageSizes + [options.paper])).sorted(), id: \.self) { size in
+                    Text(PaperGeometry.title(for: size)).tag(size)
+                }
+            }
+            Picker("한 면에", selection: $options.numberUp) {
+                ForEach([1, 2, 4, 6, 9, 16], id: \.self) { Text("\($0)쪽").tag($0) }
+            }
+            Picker("회전", selection: $options.rotation) {
+                ForEach(PrintOptions.Rotation.allCases) { Text($0.title).tag($0) }
+            }
+            Picker("인쇄 면", selection: $options.sides) {
+                Text("단면").tag(PrintOptions.Sides.oneSided)
+                Text("수동 양면").tag(PrintOptions.Sides.manualDuplex)
+                if capabilities.supportsDuplex {
+                    Text("자동 양면 · 긴 쪽").tag(PrintOptions.Sides.twoSidedLongEdge)
+                    Text("자동 양면 · 짧은 쪽").tag(PrintOptions.Sides.twoSidedShortEdge)
+                }
+            }
+            Toggle("흑백", isOn: $options.grayscale)
+                .disabled(!capabilities.supportsMonochrome)
+                .help(capabilities.supportsMonochrome ? "미리보기도 흑백으로 표시합니다" : "프린터가 흑백 지원 정보를 제공하지 않았습니다")
+            Toggle("용지에 맞추기", isOn: $options.fitToPage)
+            Toggle("논문 뒷부분·참고문헌 제외", isOn: $options.excludeReferences)
+                .help("논문을 감지하면 참고문헌·부록·뒤쪽 그림·감사·저자 정보만 있는 페이지를 통째로 제외합니다. 본문 혼합 페이지는 전체 유지합니다. 다른 문서는 기존 참고문헌 제외를 적용하며, 텍스트 없는 스캔본은 유지합니다")
         }
-        if model.totalSheets > 30 {
-            lines.append("종이가 \(model.totalSheets)장 나갑니다. 트레이에 그만큼 들어 있는지 보고 누르세요.")
-        }
-        if model.isOutsideHome, model.totalBytes > 20 * 1024 * 1024 {
-            lines.append("집 밖에서 \(PrintPreparation.byteText(model.totalBytes))를 올려 보냅니다.")
-        }
-        if !model.capabilities.supportsDuplex {
-            lines.append("양면 장치가 없어 단면으로만 나갑니다.")
-        }
-        return lines.joined(separator: " ")
     }
 }
 
@@ -1130,16 +1597,19 @@ private struct PrintDocumentList: View {
     @ObservedObject var model: PrintModel
 
     var body: some View {
-        if model.documents.isEmpty {
-            EmptyResults(
-                symbol: "printer",
-                message: "아직 보낼 문서가 없습니다.\n위에 파일을 드롭하거나 툴바에서 파일을 고르세요."
-            )
-        } else {
-            VStack(spacing: Spacing.s) {
-                ForEach(model.documents) { document in
-                    PrintDocumentRow(model: model, document: document)
-                }
+        VStack(alignment: .leading, spacing: Spacing.m) {
+            HStack {
+                Label("지금 출력할 문서", systemImage: "doc.on.doc").font(.headline)
+                Spacer()
+                Text("준비 \(model.readyDocuments.count)개 · 예상 \(model.totalSheets)장")
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+            if model.currentDocuments.isEmpty {
+                Text("상단의 파일 선택 버튼을 누르거나 창에 파일을 드롭하세요. 복사한 파일은 ⌘V로 붙여넣을 수 있습니다.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            ForEach(model.currentDocuments) { document in
+                PrintDocumentRow(model: model, document: document)
             }
         }
     }
@@ -1148,95 +1618,110 @@ private struct PrintDocumentList: View {
 private struct PrintDocumentRow: View {
     @ObservedObject var model: PrintModel
     let document: PrintModel.Document
-
+    @State private var expanded = false
+    private var options: Binding<PrintOptions> {
+        Binding(get: { model.documents.first { $0.id == document.id }?.printOptions ?? document.printOptions },
+                set: { model.setOptions($0, for: document.id) })
+    }
+    private var locked: Bool { model.isSending || model.isFinished(document) || document.isSent || document.manualFrontJob != nil }
     var body: some View {
-        HStack(spacing: Spacing.m) {
-            // 목록에서 이미 무엇이 나갈지 보인다. 종이 한 장의 모습을 그대로 줄인 것이라
-            // 모아찍기를 골랐으면 여기부터 네 쪽이 한 장에 들어간 모습으로 바뀐다.
-            Button { model.previewing = .init(id: document.id) } label: {
-                ZStack {
-                    RoundedRectangle(cornerRadius: Radius.small, style: .continuous).fill(.quaternary.opacity(0.6))
-                    if let thumbnail = document.thumbnail {
-                        Image(decorative: thumbnail, scale: 1)
-                            .resizable()
-                            .scaledToFit()
-                            .padding(3)
-                    } else if document.state == .preparing {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: symbol).foregroundStyle(colour)
+        VStack(alignment: .leading, spacing: Spacing.m) {
+            HStack(spacing: Spacing.m) {
+                Button { model.previewing = .init(id: document.id) } label: {
+                    Group {
+                        if let thumbnail = document.thumbnail {
+                            Image(decorative: thumbnail, scale: 1).resizable().scaledToFit()
+                        } else { Image(systemName: "doc.text").font(.title2).foregroundStyle(.secondary) }
+                    }.frame(width: 46, height: 60)
+                }.buttonStyle(.plain).disabled(document.composed == nil).help("인쇄 미리보기")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(document.source.lastPathComponent).font(.headline).lineLimit(2).textSelection(.enabled)
+                    Text(model.statusText(for: document)).font(.caption).foregroundStyle(statusColor)
+                    if let report = model.printJob(for: document) {
+                        Text(model.progressText(for: document, report: report)).font(.caption).foregroundStyle(.secondary)
+                        if let progress = report.progress, !report.state.isTerminal { ProgressView(value: progress).frame(maxWidth: 240) }
+                    }
+                    Text(summary).font(.caption).foregroundStyle(.secondary)
+                    if let count = document.composed?.contentPages {
+                        Text("원본 \(document.pageCount)쪽 → 출력 \(count)쪽").font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                .frame(width: 46, height: 60)
-            }
-            .buttonStyle(.plain)
-            .disabled(document.thumbnail == nil)
-            .help(document.thumbnail == nil ? "" : "크게 보기")
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(document.source.lastPathComponent)
-                    .font(.callout)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(document.statusText)
-                    .font(.caption)
-                    .foregroundStyle(colour == .red ? Color.red : .secondary)
-                    .lineLimit(2)
-                if document.isReady, document.bytes > 0 {
-                    Text(PrintPreparation.byteText(document.bytes))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            Spacer()
-            if case .sending(let fraction) = document.state {
-                ProgressView(value: fraction)
-                    .tint(.snuBlue)
-                    .frame(width: 90)
-            } else if document.isReady, document.pageCount > 0 {
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("종이 \(model.sheetCount(of: document))장")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                Spacer(minLength: 8)
+                if case .sending(let fraction) = document.state {
+                    VStack {
+                        Text("파일 전송 \(Int(min(1, max(0, fraction)) * 100))%")
+                            .font(.caption).monospacedDigit()
+                        ProgressView(value: min(1, max(0, fraction))).frame(width: 100)
+                    }
+                } else {
                     Button("미리보기") { model.previewing = .init(id: document.id) }
-                        // `.borderless`는 회색 글씨로 그려져 옆의 `종이 3장`과 구별되지
-                        // 않는다. 빠른 폴더 줄이 쓰는 것과 같은 링크 모양으로 둔다.
-                        .buttonStyle(.link)
-                        .font(.caption)
                         .disabled(document.composed == nil)
                 }
-            } else if document.isPrinted {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.snuBlueLabel)
+                Button("목록에서 빼기", systemImage: "xmark.circle") { model.remove(document) }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).disabled(model.isSending)
             }
-            Button("빼기", systemImage: "xmark.circle.fill") { model.remove(document) }
-                .buttonStyle(.borderless)
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.tertiary)
-                .disabled(model.isSending)
-                .help("이 문서를 목록에서 뺍니다")
-        }
-        .padding(Spacing.m)
-        .contentCard()
+            if document.jobID == nil, !model.isFinished(document) {
+                Button(model.cancellationRequests.contains(document.id) ? "취소 처리 중…" : "이 파일 인쇄 취소", systemImage: "xmark.circle") {
+                    model.cancelDocument(document.id)
+                }.font(.caption).disabled(model.cancellationRequests.contains(document.id))
+            }
+            if !document.isSent && !document.isPrinted && document.manualFrontJob == nil {
+                Toggle("논문 뒷부분·참고문헌 제외", isOn: options.excludeReferences)
+                    .toggleStyle(.checkbox).disabled(locked)
+                if let summary = document.composed?.referencesSummary, !summary.isEmpty {
+                    Text(summary).font(.caption).foregroundStyle(summary.contains("확인 필요") || summary.contains("불가") ? Color.orange : .secondary)
+                } else if document.isReady {
+                    Label("인쇄 미리보기 준비 중…", systemImage: "hourglass").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let job = document.jobID, document.manualFrontJob == nil {
+                HStack {
+                    Button("출력물 확인 완료", systemImage: "checkmark.circle") { model.confirmOutput(job) }
+                        .help("종이가 모두 나온 것을 직접 확인했을 때 누르세요. 서버 작업은 변경하지 않습니다")
+                    Spacer()
+                    if document.isSent, model.queue.contains(where: { $0.id == job }) {
+                        Button("작업 취소", role: .destructive) {
+                            model.cancel(PrintQueueEntry(id: job, owner: "", bytes: 0, submitted: ""))
+                        }.disabled(model.cancelingJobs.contains(job) || model.status != .ready)
+                    }
+                }.font(.caption)
+            }
+            if document.printOptions.sides == .manualDuplex {
+                Button("종이 넣는 방법 · 안내 다시 보기", systemImage: "questionmark.circle") {
+                    model.showManualGuide(for: document.id)
+                }
+            }
+            if document.manualFrontJob != nil {
+                ManualDuplexGuide(model: model, document: document)
+            } else if !document.isSent && !document.isPrinted {
+                HStack {
+                    Text("쪽 범위").font(.caption)
+                    TextField("전체 (예: 1-4, 8)", text: options.pageRange)
+                        .frame(maxWidth: 200).textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("\(document.source.lastPathComponent) 쪽 범위")
+                    Text("/ \(document.pageCount)쪽").font(.caption).foregroundStyle(.secondary)
+                }.disabled(locked)
+                if let message = model.validationMessage(for: document) {
+                    Label(message, systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                DisclosureGroup("이 파일의 인쇄 설정", isExpanded: $expanded) {
+                    PrintOptionFields(options: options, capabilities: model.capabilities).padding(.top, Spacing.s)
+                }.disabled(locked)
+                if document.printOptions.sides == .manualDuplex {
+                    Text("앞면 → 종이 재급지 안내 → 뒷면 순서입니다. 파일 하나씩 진행하며, 마지막 홀수 면의 뒷면은 비워 둡니다.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }.padding(Spacing.m).contentCard()
     }
-
-    private var symbol: String {
-        switch document.state {
-        case .preparing: "hourglass"
-        case .ready: "doc"
-        case .sending: "arrow.up.doc"
-        case .sent: "clock"
-        case .printed: "checkmark.circle.fill"
-        case .failed: "exclamationmark.triangle.fill"
-        }
+    private var statusColor: Color {
+        if case .failed = document.state { return .red }
+        return .secondary
     }
-
-    private var colour: Color {
-        switch document.state {
-        case .failed: .red
-        case .printed: .snuBlueLabel
-        default: .secondary
-        }
+    private var summary: String {
+        let value = document.printOptions
+        return "\(value.paper) · \(value.grayscale ? "흑백" : "컬러") · 한 면에 \(value.numberUp)쪽 · \(value.sides.title) · \(value.copies)부 · 종이 \(model.sheetCount(of: document))장"
     }
 }
 
@@ -1274,6 +1759,23 @@ private struct PrintPreviewSheet: View {
                     .keyboardShortcut(.cancelAction)
             }
 
+            if let document {
+                Toggle("논문 뒷부분·참고문헌 제외", isOn: Binding(
+                    get: { document.printOptions.excludeReferences },
+                    set: { value in
+                        var options = document.printOptions
+                        options.excludeReferences = value
+                        model.setOptions(options, for: document.id)
+                    }
+                )).toggleStyle(.checkbox)
+                    .disabled(model.isSending || document.isSent || document.isPrinted || document.manualFrontJob != nil)
+                if let summary = document.composed?.referencesSummary {
+                    Text(summary).font(.caption).foregroundStyle(summary.contains("확인 필요") || summary.contains("불가") ? Color.orange : .secondary)
+                } else {
+                    Label("변경한 설정으로 미리보기 갱신 중…", systemImage: "hourglass").font(.caption)
+                }
+            }
+
             ZStack {
                 RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
                     .fill(.quaternary.opacity(0.4))
@@ -1304,32 +1806,37 @@ private struct PrintPreviewSheet: View {
                     .keyboardShortcut(.rightArrow, modifiers: [])
                     .labelStyle(.iconOnly)
                 Spacer()
-                Button("인쇄") {
+                Button(document?.printOptions.sides == .manualDuplex ? "이 파일 앞면 인쇄" : "이 파일 인쇄") {
                     dismiss()
-                    model.printAll()
+                    model.printAll(only: documentID)
                 }
                 .buttonStyle(.glassProminent)
                 .tint(.snuBlue)
-                .disabled(!model.canPrint)
+                .disabled(document.map { !model.canPrintDocument($0) } ?? true)
             }
         }
         .padding(Spacing.l)
         .frame(minWidth: 620, minHeight: 700)
+        .onChange(of: sheets) { _, count in index = min(index, max(0, count - 1)) }
         .task(id: renderKey) { await render() }
     }
 
     /// 장을 넘기거나 설정을 바꾸면 다시 그린다.
-    private var renderKey: String { "\(documentID)|\(index)|\(document?.previewSignature ?? "")" }
+    private var renderKey: String {
+        "\(documentID)|\(index)|\(document?.previewSignature ?? "")|\(document?.printOptions.grayscale ?? false)"
+    }
 
     private var caption: String {
         guard let document else { return "" }
-        var parts = [model.options.paper]
-        if model.options.rotation != .none { parts.append(model.options.rotation.title) }
-        if model.options.numberUp > 1 { parts.append("모아찍기 \(model.options.numberUp)장") }
-        if model.options.grayscale { parts.append("흑백") }
-        let range = model.options.pageRange.trimmingCharacters(in: .whitespaces)
-        parts.append(range.isEmpty ? "\(document.pageCount)쪽 전체" : "\(range)쪽")
-        if model.options.copies > 1 { parts.append("\(model.options.copies)부") }
+        let options = model.options(for: document)
+        var parts = [options.paper]
+        if options.rotation != .none { parts.append(options.rotation.title) }
+        if options.numberUp > 1 { parts.append("모아찍기 \(options.numberUp)장") }
+        if options.grayscale { parts.append("흑백") }
+        let range = document.pageRange.trimmingCharacters(in: .whitespaces)
+        parts.append(range.isEmpty ? "원본 \(document.pageCount)쪽" : "원본 \(range)쪽")
+        if let count = document.composed?.contentPages { parts.append("출력 \(count)쪽") }
+        if options.copies > 1 { parts.append("\(options.copies)부") }
         parts.append("종이 \(model.sheetCount(of: document))장")
         return parts.joined(separator: " · ")
     }
@@ -1337,41 +1844,13 @@ private struct PrintPreviewSheet: View {
     private func render() async {
         guard sheets > 0 else { image = nil; return }
         isRendering = true
-        image = await model.previewImage(for: documentID, sheet: min(index, sheets - 1), maxPixel: 1400)
+        let rendered = await model.previewImage(for: documentID, sheet: min(index, sheets - 1), maxPixel: 1400)
+        guard !Task.isCancelled else { return }
+        image = rendered
         isRendering = false
     }
 }
 
-private struct PrintQueuePanel: View {
-    @ObservedObject var model: PrintModel
-
-    var body: some View {
-        if !model.queue.isEmpty {
-            VStack(alignment: .leading, spacing: Spacing.s) {
-                Text("서버 큐 \(model.queue.count)건").font(.headline)
-                ForEach(model.queue) { entry in
-                    HStack(spacing: Spacing.m) {
-                        Image(systemName: "doc.text").foregroundStyle(.secondary)
-                        Text(entry.id).font(.callout).monospaced()
-                        Text(PrintPreparation.byteText(entry.bytes))
-                            .font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Text(entry.submitted).font(.caption).foregroundStyle(.tertiary).lineLimit(1)
-                        Button("취소") { model.cancel(entry) }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                            .help("이 작업을 서버 큐에서 지웁니다")
-                    }
-                }
-                Text("여기 남아 있다는 것은 아직 종이가 나오지 않았다는 뜻입니다.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(Spacing.l)
-            .glassPanel()
-        }
-    }
-}
 // MARK: - 개요 타일
 
 struct PrintOverviewTile: View {
@@ -1425,7 +1904,7 @@ struct PrintSettingsTab: View {
                 TextField("계정", text: $model.serverDraft.user, prompt: Text("서버에 로그인하는 이름"))
                 Stepper("SSH 포트: \(model.serverDraft.sshPort)", value: $model.serverDraft.sshPort, in: 1...65535)
                 LabeledContent("지금 붙은 주소", value: model.routeText.isEmpty ? "아직 붙지 않았습니다" : model.routeText)
-                Text("프린터는 집에 둔 서버(라즈베리파이 같은 것이면 충분합니다)에 USB로 붙어 있고, 이 앱은 SSH로 명령만 보냅니다. 집 주소와 집 밖에서 쓸 주소를 모두 적어 두면 어디에 있든 같은 화면이 그대로 뜹니다. **비워 두면 프린트 화면은 아무것도 하지 않습니다** — 서버가 없어도 나머지 기능은 그대로 씁니다.")
+                Text("프린터는 집에 둔 서버(라즈베리파이 같은 것이면 충분합니다)에 USB로 붙어 있고, 이 앱은 SSH로 명령만 보냅니다. 집 주소와 집 밖에서 쓸 주소를 모두 적어 두면 어디에 있든 같은 화면이 그대로 뜹니다. **비워 두면 프린트 화면은 아무것도 하지 않습니다.** 서버가 없어도 나머지 기능은 그대로 씁니다.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("이 앱의 열쇠") {

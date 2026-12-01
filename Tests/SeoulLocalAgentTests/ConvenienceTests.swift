@@ -218,29 +218,6 @@ struct ConvenienceTests {
         #expect(ToolWorkspace.rejectionMessage([file, unsupported], accepting: ["png"])?.contains("1개") == true)
     }
 
-    @Test("YouTube 원본 우선, 자동 매칭 무시, 사용자 지정 파일 보존")
-    func musicRouting() {
-        var track = Track(origin: .youtube, originID: "dQw4w9WgXcQ", title: "원본", artist: "아티스트")
-        #expect(MusicPlaybackPolicy.usesOriginalYouTube(track, enabled: true))
-        #expect(!MusicPlaybackPolicy.usesOriginalYouTube(track, enabled: false))
-        track.asset = PlaybackAsset(provider: .audius, id: "other", title: "다른 음원", artist: "아티스트",
-            duration: 10, confidence: 1, resolvedAt: .now, isManual: false)
-        #expect(MusicPlaybackPolicy.usesOriginalYouTube(track, enabled: true))
-        track.asset?.isManual = true
-        #expect(!MusicPlaybackPolicy.usesOriginalYouTube(track, enabled: true))
-    }
-
-    @Test("잘못된 YouTube ID는 웹뷰 생성 전에 거부한다")
-    @MainActor
-    func invalidVideoID() {
-        let embed = YouTubeEmbedPlayer()
-        var failed = false
-        embed.onFailure = { _ in failed = true }
-        embed.load(videoID: "';alert(1)//")
-        #expect(failed)
-        #expect(embed.webView == nil)
-    }
-
     private func transcript(_ text: String) -> TranscriptRun {
         .init(id: UUID(), recordingID: "fixture", createdAt: .now, completedAt: .now, duration: 1,
               settings: .init(), backend: nil, text: text, segments: [], engineVersion: "fixture", isLegacy: false)
@@ -324,7 +301,9 @@ struct ConvenienceTests {
         #expect(second.jobs.first?.isFinished == true)
         #expect(first.jobs.first?.isFinished == false)
         #expect(first.jobs.count == 1)
-        #expect(ToolHistory(directory: directory).entries.count == 5)
+        // The stopped batch never started its file, so it leaves no record:
+        // three earlier runs plus the other tool's one.
+        #expect(ToolHistory(directory: directory).entries.count == 4)
     }
 
     @MainActor

@@ -256,8 +256,13 @@ struct SeoulLocalAgentTests {
 
     @Test("Notion allowlist rejects every other parent")
     func notionAllowlist() {
-        #expect(NotionParentPolicy.allowsWrite(parentID: "3b8b3e65-af46-8037-aa2f-e625ef9f5662"))
-        #expect(!NotionParentPolicy.allowsWrite(parentID: "00000000-0000-0000-0000-000000000000"))
+        let allowed = "1a2b3c4d-0000-4000-8000-00000000abcd"
+        #expect(NotionParentPolicy.allowsWrite(parentID: allowed.uppercased(), allowed: allowed))
+        #expect(!NotionParentPolicy.allowsWrite(parentID: "00000000-0000-0000-0000-000000000000", allowed: allowed))
+        // 설정 파일이 없으면 어느 페이지에도 쓰지 않는다.
+        #expect(!NotionParentPolicy.allowsWrite(parentID: allowed, allowed: ""))
+        let empty = FileManager.default.temporaryDirectory.appending(path: "notion-parent-\(UUID())")
+        #expect(NotionParentPolicy.allowedParentID(directory: empty).isEmpty)
     }
 
     @Test("Same source item is written once")
@@ -434,10 +439,23 @@ struct SeoulLocalAgentTests {
     }
 
     @Test("Cancelling process runner terminates its child promptly")
-    func processRunnerCancellation() async {
+    func processRunnerCancellation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "process-cancel-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let ready = directory.appending(path: "ready")
+        let task = Task {
+            try await ProcessRunner().run("/bin/sh", ["-c", "printf ready > \"$1\"; exec /bin/sleep 30", "cancel-test", ready.path])
+        }
+        defer { task.cancel() }
+        let deadline = Date().addingTimeInterval(15)
+        while !FileManager.default.fileExists(atPath: ready.path), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(FileManager.default.fileExists(atPath: ready.path), "취소 전에 실제 자식이 실행되어야 합니다")
+        // Measure the response to cancellation, not scheduling time spent behind
+        // unrelated CPU-heavy PDF tests before the cancellation was requested.
         let started = Date()
-        let task = Task { try await ProcessRunner().run("/bin/sleep", ["30"]) }
-        try? await Task.sleep(for: .milliseconds(150))
         task.cancel()
         do {
             _ = try await task.value

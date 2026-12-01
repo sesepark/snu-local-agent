@@ -32,6 +32,9 @@ struct ToolJob: Identifiable, Sendable {
 
     var isFinished: Bool { if case .done = state { true } else { false } }
 
+    /// Stopped by the user — while running, or before it ever started.
+    var isCancelled: Bool { if case .skipped = state { true } else { false } }
+
     var isFailed: Bool {
         switch state {
         case .failed, .skipped: true
@@ -162,24 +165,31 @@ enum ToolWorkspace {
 
     /// Walks dropped folders for anything this tool accepts. Bounded on depth and
     /// count so dropping a home folder by accident cannot hang the app.
-    static func expand(_ urls: [URL], accepting extensions: Set<String>, maxDepth: Int = 3, limit: Int = 500) -> (files: [URL], truncated: Bool) {
+    /// How many files one batch takes.
+    static let batchLimit = 500
+
+    static func expand(_ urls: [URL], accepting extensions: Set<String>, maxDepth: Int = 3, limit: Int = batchLimit) -> (files: [URL], truncated: Bool) {
         var files: [URL] = []
         var seen = Set<String>()
+        var seenDirectories = Set<String>()
         var truncated = false
         var queue: [(URL, Int)] = urls.map { ($0, 0) }
-        while !queue.isEmpty {
-            let (url, depth) = queue.removeFirst()
-            if files.count >= limit { truncated = true; break }
+        var next = 0
+        while next < queue.count {
+            let (url, depth) = queue[next]
+            next += 1
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
             if isDirectory.boolValue {
-                guard depth < maxDepth else { continue }
+                guard depth < maxDepth, seenDirectories.insert(url.resolvingSymlinksInPath().path).inserted else { continue }
                 let children = (try? FileManager.default.contentsOfDirectory(
                     at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
                 )) ?? []
                 queue.append(contentsOf: children.sorted { $0.lastPathComponent < $1.lastPathComponent }.map { ($0, depth + 1) })
             } else if extensions.contains(url.pathExtension.lowercased()) {
-                if seen.insert(url.resolvingSymlinksInPath().path).inserted { files.append(url) }
+                guard seen.insert(url.resolvingSymlinksInPath().path).inserted else { continue }
+                if files.count >= max(0, limit) { truncated = true; break }
+                files.append(url)
             }
         }
         return (files, truncated)
@@ -204,6 +214,30 @@ final class BatchToolModel: ObservableObject {
     @Published private(set) var status: String
     @Published private(set) var eta: TimeInterval?
     @Published var error: String?
+    /// A drop that turned out to be a big folder, waiting for one confirmation.
+    @Published private(set) var pendingLoad: PendingLoad?
+
+    /// Above this many files a drop asks before it starts. A whole 다운로드
+    /// folder once went in by accident: 279 documents, every PowerPoint opening
+    /// in turn, until someone pressed 중단.
+    static let confirmationThreshold = 30
+
+    struct PendingLoad: Identifiable {
+        let id = UUID()
+        let files: [URL]
+        let worker: any BatchToolWorker
+        let notice: String?
+
+        /// "PPTX 93 · DOCX 43 · TXT 37 · 그 밖 12".
+        var breakdown: String {
+            let counts = Dictionary(grouping: files) { $0.pathExtension.uppercased() }.mapValues(\.count)
+            let sorted = counts.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+            var parts = sorted.prefix(5).map { "\($0.key.isEmpty ? "확장자 없음" : $0.key) \($0.value)" }
+            let rest = sorted.dropFirst(5).reduce(0) { $0 + $1.value }
+            if rest > 0 { parts.append("그 밖 \(rest)") }
+            return parts.joined(separator: " · ")
+        }
+    }
 
     /// Names the temporary folder and the `UserDefaults` key for the last save
     /// location, so two tools never fight over either.
@@ -236,10 +270,29 @@ final class BatchToolModel: ObservableObject {
         return min(1, (Double(settled) + running) / Double(jobs.count))
     }
 
+    var failedCount: Int { jobs.filter { if case .failed = $0.state { true } else { false } }.count }
+    var cancelledCount: Int { jobs.filter { if case .skipped = $0.state { true } else { false } }.count }
     var countText: String {
-        let settled = jobs.filter { $0.isFinished || $0.isFailed }.count
-        return "\(settled)/\(jobs.count)개"
+        "완료 \(jobs.filter(\.isFinished).count) · 실패 \(failedCount) · 취소/제외 \(cancelledCount) / \(jobs.count)개"
     }
+
+    func retryFailed() {
+        guard !isRunning, failedCount > 0, let worker = lastWorker else { return }
+        error = nil
+        start(worker, keepingCompleted: true)
+    }
+
+    /// After 중단: runs what never finished — stopped, never started, failed —
+    /// under the settings the batch started with. Finished files are kept as
+    /// they are rather than done again.
+    var canResume: Bool { !isRunning && cancelledCount > 0 && lastWorker != nil }
+
+    func resumeRemaining() {
+        guard canResume, let worker = lastWorker else { return }
+        error = nil
+        start(worker, keepingCompleted: true, resumingCancelled: true)
+    }
+
 
     var etaText: String {
         guard isRunning, let eta else { return "" }
@@ -260,17 +313,48 @@ final class BatchToolModel: ObservableObject {
     /// Replaces the list rather than appending: every one of these tools has a
     /// settings panel above the grid, and mixing files run under two different
     /// settings into one grid makes the before/after numbers meaningless.
-    func load(_ urls: [URL], worker: any BatchToolWorker) {
+    ///
+    /// - Parameter expanded: The caller already walked the dropped folders
+    ///   (형식 변환 does, to pick a format). Filtered here rather than walked a
+    ///   second time.
+    func load(_ urls: [URL], worker: any BatchToolWorker, expanded: (files: [URL], truncated: Bool)? = nil) {
         guard !isRunning else {
             error = "처리 중입니다. 끝나거나 중단한 뒤에 넣어 주세요."
             return
         }
-        let (files, truncated) = ToolWorkspace.expand(urls, accepting: worker.accepts)
+        let (files, truncated): ([URL], Bool)
+        if let walked = expanded {
+            // Filter to this target first, then cap: the caller's walk counted
+            // files this target does not take.
+            let accepted = walked.files.filter { worker.accepts.contains($0.pathExtension.lowercased()) }
+            files = Array(accepted.prefix(ToolWorkspace.batchLimit))
+            truncated = accepted.count > ToolWorkspace.batchLimit || walked.truncated
+        } else {
+            (files, truncated) = ToolWorkspace.expand(urls, accepting: worker.accepts)
+        }
         guard !files.isEmpty else {
             error = "이 도구가 다룰 수 있는 파일이 없습니다."
             return
         }
-        error = truncated ? "한 번에 500개까지만 처리합니다. 나머지는 다시 넣어 주세요." : ToolWorkspace.rejectionMessage(urls, accepting: worker.accepts)
+        let notice = truncated ? "한 번에 500개까지만 처리합니다. 나머지는 다시 넣어 주세요." : ToolWorkspace.rejectionMessage(urls, accepting: worker.accepts)
+        if files.count > Self.confirmationThreshold {
+            pendingLoad = PendingLoad(files: files, worker: worker, notice: notice)
+            return
+        }
+        begin(files, worker: worker, notice: notice)
+    }
+
+    func confirmPendingLoad() {
+        guard let pending = pendingLoad else { return }
+        pendingLoad = nil
+        guard !isRunning else { return }
+        begin(pending.files, worker: pending.worker, notice: pending.notice)
+    }
+
+    func cancelPendingLoad() { pendingLoad = nil }
+
+    private func begin(_ files: [URL], worker: any BatchToolWorker, notice: String?) {
+        error = notice
         jobs = files.map { ToolJob(source: $0) }
         selection.removeAll()
         start(worker)
@@ -289,10 +373,17 @@ final class BatchToolModel: ObservableObject {
         start(worker)
     }
 
-    private func start(_ worker: any BatchToolWorker) {
+    private func start(_ worker: any BatchToolWorker, keepingCompleted: Bool = false, resumingCancelled: Bool = false) {
         // A rerun is a new historical result, not a mutation of the previous one.
         selection.removeAll()
-        jobs = jobs.map { old in ToolJob(source: old.source) }
+        jobs = jobs.map { old in
+            if keepingCompleted {
+                if case .failed = old.state { return ToolJob(source: old.source) }
+                if resumingCancelled, old.isCancelled { return ToolJob(source: old.source) }
+                return old
+            }
+            return ToolJob(source: old.source)
+        }
         lastWorker = worker
         let total = jobs.count
         estimator = ToolETA()
@@ -323,10 +414,14 @@ final class BatchToolModel: ObservableObject {
         for index in jobs.indices {
             if Task.isCancelled { return }
             let job = jobs[index]
+            guard job.state == .waiting else { continue }
             do {
                 let info = try await worker.inspect(job.source)
                 update(at: index) { $0.detail = info.detail }
                 estimator.add(id: job.id, bucket: job.source.pathExtension.lowercased(), estimate: info.estimatedSeconds)
+            } catch is CancellationError {
+                // 중단이지 이 파일의 실패가 아니다. `finish`가 시작하지 않은 것으로 정리한다.
+                return
             } catch {
                 update(at: index) { $0.state = .failed(Self.message(for: error)) }
             }
@@ -336,7 +431,9 @@ final class BatchToolModel: ObservableObject {
     }
 
     private func runAll(_ worker: any BatchToolWorker, directory: URL) async {
-        let pending = jobs.indices.filter { !jobs[$0].isFailed }
+        // Stopped while the headers were being read: start nothing.
+        guard !Task.isCancelled else { return }
+        let pending = jobs.indices.filter { jobs[$0].state == .waiting }
         let limit = max(1, worker.concurrency)
         await withTaskGroup(of: Void.self) { group in
             var next = 0
@@ -363,8 +460,10 @@ final class BatchToolModel: ObservableObject {
         )
         let started = Date()
         update(at: index) { $0.state = .working(0) }
+        let throttle = ProgressThrottle()
         do {
-            let outcome = try await worker.run(job.source, to: destination) { fraction in
+            let outcome = try await worker.run(job.source, to: destination) { [weak self] fraction in
+                guard throttle.accept(fraction) else { return }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     guard self.jobs.indices.contains(index), self.jobs[index].id == identifier else { return }
@@ -392,25 +491,33 @@ final class BatchToolModel: ObservableObject {
             update(at: index) { $0.state = .failed(Self.message(for: error)) }
             estimator.drop(id: identifier)
         }
-        let completed = jobs[index]
-        history.record(.init(id: completed.id, tool: name, source: completed.source, output: completed.output,
-            saveName: saveName(for: completed), settings: worker.historySettings,
-            detail: "\(completed.detail) · \(completed.statusText)", succeeded: completed.isFinished))
+        // Written once, when the batch ends. A 300-file batch used to rewrite
+        // the whole archive on the main thread 300 times.
+        history.record(historyEntry(for: jobs[index], settings: worker.historySettings), deferringSave: true)
         refreshETA(force: true)
+    }
+
+    private func historyEntry(for job: ToolJob, settings: String) -> ToolHistoryEntry {
+        .init(id: job.id, tool: name, source: job.source, output: job.output,
+              saveName: saveName(for: job), settings: settings,
+              detail: "\(job.detail) · \(job.statusText)", succeeded: job.isFinished,
+              cancelled: job.isCancelled ? true : nil)
     }
 
     private func finish(total: Int) {
         for index in jobs.indices {
             if case .waiting = jobs[index].state { jobs[index].state = .skipped("중단했습니다.") }
         }
-        history.record(jobs.map { job in
-            .init(id: job.id, tool: name, source: job.source, output: job.output,
-                saveName: saveName(for: job), settings: lastWorker?.historySettings ?? name,
-                detail: "\(job.detail) · \(job.statusText)", succeeded: job.isFinished)
-        })
+        // Stopped files are left out here. One that never started leaves
+        // nothing to remember — it is where it was and can simply go in again;
+        // recording those as failures once buried 지난 내역 under 269 rows from
+        // a single 중단. One stopped mid-run was already recorded, as stopped,
+        // by `runOne`. This call also writes what `runOne` deferred.
+        let settings = lastWorker?.historySettings ?? name
+        history.record(jobs.filter { !$0.isCancelled }.map { historyEntry(for: $0, settings: settings) })
         let succeeded = jobs.filter(\.isFinished).count
         if Task.isCancelled {
-            status = "중단했습니다."
+            status = "요청을 취소했습니다. 이미 계산 중인 AI 파일은 마무리 후 자원을 반납합니다."
         } else if succeeded == total {
             status = "\(succeeded)개를 마쳤습니다."
         } else {

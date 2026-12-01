@@ -8,9 +8,8 @@ import UniformTypeIdentifiers
 /// PDF 편집.
 ///
 /// The odd one out among the file tools: there is no queue and no batch, just
-/// one document and a selection. What it keeps from the others is the shape —
-/// the name in the title bar, the drop well first in the body, the controls in
-/// one glass panel, and the primary action at the right of the toolbar.
+/// one document and a selection. Imports live in the toolbar and the whole
+/// workspace accepts drops; page controls sit above the current document.
 struct PDFEditorView: View {
     @ObservedObject var controller: AutomationController
 
@@ -31,16 +30,6 @@ struct PDFEditorView: View {
 
     var body: some View {
         WorkspaceScreen(title: AppSection.pdf.title, subtitle: AppSection.pdf.subtitle) {
-            ToolDropWell(
-                symbol: "doc.on.doc",
-                hint: model.isEmpty
-                    ? "여기로 PDF를 드롭하세요 · 여러 개를 넣으면 순서대로 합칩니다"
-                    : "여기로 PDF를 더 드롭하면 뒤에 붙습니다",
-                busyHint: "처리하는 중입니다",
-                isBusy: model.isBusy,
-                onURLs: { model.isEmpty ? model.open($0) : model.append($0) }
-            )
-
             if !model.isEmpty {
                 pageTools
             }
@@ -53,17 +42,18 @@ struct PDFEditorView: View {
             if model.isEmpty {
                 EmptyResults(
                     symbol: AppSection.pdf.symbol,
-                    message: "아직 열린 PDF가 없습니다.\n위에 PDF를 드롭하거나 툴바에서 열어 주세요."
+                    message: "아직 열린 PDF가 없습니다.\n창에 PDF를 드롭하거나 상단에서 열어 주세요."
                 )
             } else {
                 pageGrid
             }
         }
+        .fileInputTarget(isEnabled: !model.isBusy) { model.isEmpty ? model.open($0) : model.append($0) }
         .animation(.appContent, value: model.revision)
         .animation(.appContent, value: model.error)
         .toolbar { toolbar }
         .sheet(isPresented: $showsPasswordEntry) { passwordSheet }
-        .sheet(item: Binding(get: { model.passwordPrompt.map(LockedFile.init) }, set: { _ in model.passwordPrompt = nil })) { locked in
+        .sheet(item: Binding(get: { model.passwordPrompt.map(LockedFile.init) }, set: { if $0 == nil { model.cancelPendingOpen() } })) { locked in
             unlockSheet(locked.url)
         }
         .sheet(isPresented: $showsStampSheet) { stampSheet }
@@ -98,7 +88,7 @@ struct PDFEditorView: View {
             .help("편집한 PDF를 프린트 탭으로 넘깁니다. 고른 쪽이 있으면 그 쪽만 넘어갑니다")
         }
         ToolbarItem {
-            Menu("저장", systemImage: "square.and.arrow.down") {
+            Menu("내보내기·닫기", systemImage: "ellipsis") {
                 Button("고른 쪽만 저장…", systemImage: "doc.badge.plus") { model.saveSelected() }
                     .disabled(!model.hasSelection)
                 Button("쪽마다 나눠 저장…", systemImage: "square.split.2x1") { model.saveEachPage() }
@@ -108,17 +98,18 @@ struct PDFEditorView: View {
                     .disabled(model.isEmpty)
                 Divider()
                 Button("닫기", systemImage: "xmark.circle", role: .destructive) { model.close() }
-                    .disabled(model.isEmpty)
+                    .disabled(model.isEmpty || model.isBusy)
             }
             .help("일부만 저장하거나, 나눠 저장하거나, 암호를 걸어 저장합니다")
         }
         ToolbarSpacer(.flexible)
         ToolbarItem {
-            Button("PDF 열기…", systemImage: "folder") {
-                chooseFiles(title: "PDF 선택", startingAt: model.lastSaveFolder) { urls in
+            FileSelectionMenu(title: model.isEmpty ? "PDF 열기…" : "PDF 추가…", recent: model.lastSaveFolder) { directory in
+                chooseFiles(title: "PDF 선택", startingAt: directory) { urls in
                     model.isEmpty ? model.open(urls) : model.append(urls)
                 }
             }
+            .disabled(model.isBusy)
             .help("PDF를 고릅니다. 이미 열려 있으면 뒤에 붙입니다")
         }
         ToolbarItem {
@@ -221,15 +212,16 @@ struct PDFEditorView: View {
             SecureField("암호", text: $password)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 240)
+            if let error = model.error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
         } cancel: {
-            model.passwordPrompt = nil
+            model.cancelPendingOpen()
             password = ""
         } apply: {
             let entered = password
-            let target = url
-            model.passwordPrompt = nil
             password = ""
-            model.open([target], password: entered)
+            model.unlockPendingDocument(password: entered)
         }
     }
 

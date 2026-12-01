@@ -736,8 +736,10 @@ struct CompressionToolTests {
         defer { try? FileManager.default.removeItem(at: source) }
 
         let request = CompressionRequest(mode: .level, level: .standard, imageFormat: .webp)
-        let destination = try CompressionWorkspace.directory()
-            .appending(path: "webp-\(UUID().uuidString.prefix(6)).webp")
+        let directory = FileManager.default.temporaryDirectory.appending(path: "webp-test-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let destination = directory.appending(path: "result.webp")
         let outcome = try await ImageCompressor().compress(source, to: destination, request: request) { _, _ in }
         defer { try? FileManager.default.removeItem(at: outcome.output) }
 
@@ -757,7 +759,7 @@ struct CompressionToolTests {
 
         // Nothing is left behind in the working folder.
         let leftovers = try FileManager.default.contentsOfDirectory(
-            at: CompressionWorkspace.directory(), includingPropertiesForKeys: nil
+            at: directory, includingPropertiesForKeys: nil
         )
         #expect(
             !leftovers.contains { $0.lastPathComponent.hasSuffix(".png") && $0.lastPathComponent.count < 20 },

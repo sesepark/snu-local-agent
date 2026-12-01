@@ -56,7 +56,10 @@ struct ClassifiedItem: Codable, Hashable, Identifiable {
     var displaySummary: String?
     var displayNextAction: String?
     var confidence: Double?
-    /// A required course task that directly affects grades or attendance.
+    /// 수강 과목에서 하지 않으면 성적·출석에 직접 불이익이 생기는 의무인가.
+    ///
+    /// `action`보다 좁다. 장학금 신청, 회신, 선택 행사처럼 해야 할 수는 있지만 성적과
+    /// 무관한 것은 거짓이고, 과제·시험·필수 퀴즈처럼 평가에 바로 닿는 것만 참이다.
     var academicObligation: Bool? = nil
     /// Set when the user's own "always important" pattern matched. The heuristic
     /// quality gate must not overrule an explicit user rule.
@@ -192,7 +195,7 @@ enum RunPhase: String {
     case idle = "대기 중"
     case collecting = "수집 중"
     case classifying = "로컬 LLM 분석 중"
-    case writing = "Notion 작성 중"
+    case writing = "보관함에 저장·마무리 중"
     case completed = "완료"
     case failed = "실패"
     case cancelled = "취소됨"
@@ -247,13 +250,13 @@ enum ASRModelChoice: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .qwen06B8Bit: "초고속 · 0.6B 8-bit"
         case .qwen06B: "균형 · 0.6B"
-        case .qwen17B: "정밀 · 1.7B 8-bit"
+        case .qwen17B: "정밀 · 1.7B 8-bit · 권장"
         case .qwen17BSpeculative: "실험 · 1.7B + 0.6B 초안"
         }
     }
     var explanation: String {
         switch self {
-        case .qwen06B8Bit: return "가장 빠른 권장값. 한국어·영어 품질 손실을 작게 유지하면서 8-bit로 가볍게 실행합니다."
+        case .qwen06B8Bit: return "가장 빠른 선택입니다. 짧은 받아쓰기나 속도가 우선일 때 적합합니다."
         case .qwen06B: return "0.6B 원본 정밀도. 초고속보다 조금 느리지만 양자화에 따른 품질 손실이 없습니다."
         case .qwen17B: return "가장 정확한 모델. FLEURS 기준 초고속보다 오류가 약 22% 적고(한국어 CER 4.87→3.79), 8-bit라 원본 정밀도보다 4배 빠릅니다. 60분 녹음에 2~3분."
         case .qwen17BSpeculative: return "1.7B가 결과를 만들고 0.6B가 토큰을 미리 제안합니다. 화자 구분용 모델이 아니며 일부 녹음에서는 더 느릴 수 있습니다."
@@ -353,11 +356,21 @@ enum AppSection: String, CaseIterable, Identifiable {
     case overview
     case documents, scan, pdf, print
     case transcription, audioCleanup, cutout, upscale
-    case music
+    case settings
     case compression, convert
     case briefing, archive, briefingCalendar
 
     var id: String { rawValue }
+
+    /// Search the words already used to describe each screen, ignoring spacing
+    /// at the edges and allowing multiple terms in any order.
+    static func matching(_ query: String) -> [AppSection] {
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        return allCases.filter { section in
+            let text = section.title + " " + section.hint + " " + section.subtitle
+            return terms.allSatisfy { text.localizedCaseInsensitiveContains($0) }
+        }
+    }
 
     /// The name in the sidebar *and* in the window title bar. Screens used to
     /// re-state a slightly different title inside their own content — the
@@ -374,7 +387,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .audioCleanup: "소리 다듬기"
         case .cutout: "누끼 따기"
         case .upscale: "화질 올리기"
-        case .music: "음악"
+        case .settings: "설정"
         case .compression: "용량 줄이기"
         case .convert: "형식 변환"
         case .briefing: "자동 브리핑"
@@ -394,7 +407,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .audioCleanup: "강의·회의 녹음에서 에어컨 소리와 웅성거림을 걷어내고 음량을 고르게 맞춥니다. 영상을 넣으면 소리만 꺼내 다듬습니다."
         case .cutout: "사진을 드롭하면 배경을 지운 투명 PNG를 만듭니다. 모델은 이 Mac에서만 실행되고 사진은 기기를 벗어나지 않습니다."
         case .upscale: "작거나 흐린 사진을 크고 또렷하게 만듭니다. 뒷자리에서 찍은 슬라이드나 저해상도 스캔에 씁니다."
-        case .music: "YouTube에서 곡을 찾아 내 플레이리스트를 만들고, 소리는 광고가 없는 음원으로만 냅니다 — 내 파일·Audius·Internet Archive."
+        case .settings: "모양, AI 모델, 연결과 도구 설정을 바꿉니다."
         case .compression: "사진·PDF·영상의 용량을 이 Mac에서 줄입니다. 파일은 기기를 벗어나지 않고 원본도 그대로 남습니다."
         case .convert: "사진·오디오·영상·문서를 다른 형식으로 바꿉니다. 필요한 것은 전부 이 Mac 안에서 처리합니다."
         case .briefing: "메일·메시지·웹 공지를 모아 이 Mac의 모델로 정리합니다. 수집부터 저장까지의 상태를 여기서 봅니다."
@@ -416,7 +429,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .audioCleanup: "잡음 빼고 음량 고르게"
         case .cutout: "배경 지운 투명 PNG"
         case .upscale: "작고 흐린 사진을 크게"
-        case .music: "광고 없이 듣는 내 플레이리스트"
+        case .settings: "앱 환경 설정"
         case .compression: "사진·PDF·영상 용량 줄이기"
         case .convert: "다른 형식으로 바꾸기"
         case .briefing: "메일·공지 모아 정리하기"
@@ -438,8 +451,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         // Deliberately the mirror image of 용량 줄이기: the two tools do opposite
         // things and the sidebar should say so before the label is read.
         case .upscale: "arrow.up.left.and.arrow.down.right"
-        // 음악 앱이 늘 쓰는 기호. 여기서 다른 것을 쓸 이유가 없다.
-        case .music: "music.note"
+        case .settings: "gearshape"
         case .compression: "arrow.down.right.and.arrow.up.left"
         case .convert: "arrow.triangle.2.circlepath"
         case .briefing: "tray.full"
@@ -452,7 +464,6 @@ enum AppSection: String, CaseIterable, Identifiable {
     /// letter instead — the same answer Apple's own apps reach when a sidebar
     /// outgrows ten rows. 자동 브리핑 and its 보관함 are one subject with two
     /// screens, so they share ⌘B and ⇧⌘B rather than taking unrelated letters.
-    /// ⌘R is left to 인박스 정리 시작 rather than given to a screen.
     var shortcut: KeyEquivalent {
         switch self {
         case .overview: "1"
@@ -465,17 +476,14 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .upscale: "8"
         case .compression: "9"
         case .convert: "0"
-        case .music: "m"
+        case .settings: ","
         case .print: "p"
         case .briefing, .archive, .briefingCalendar: "b"
         }
     }
 
-    /// 화면 문구에 적을 단축키. `⌃⌘T`처럼 사람이 눌러 볼 수 있는 모양이다.
-    ///
-    /// **손으로 적지 않는다.** `수집 데이터` 화면이 `학습된 정책`을 `⌥⌘T`라고 적고 있었는데,
-    /// 그 조합은 macOS가 도구 막대를 감추는 데 이미 쓰고 있어 이 앱까지 오지 못한다(바로 아래
-    /// 주석이 그 이유로 `⌃`를 고른 자리다). 화면과 정의가 두 곳에 있으면 한쪽만 바뀐다.
+    /// 화면 문구에 적을 단축키. `⌥⌘B`처럼 사람이 눌러 볼 수 있는 모양이다. 화면과 정의가
+    /// 두 곳에 있으면 한쪽만 바뀌므로 손으로 적지 않는다.
     var shortcutLabel: String {
         var text = ""
         if shortcutModifiers.contains(.control) { text += "⌃" }
@@ -485,11 +493,10 @@ enum AppSection: String, CaseIterable, Identifiable {
         return text + String(shortcut.character).uppercased()
     }
 
-    /// 자동 브리핑과 그 보관함은 한 주제의 두 화면이라 같은 글자를 나눠 쓴다.
-    /// `⌘B`는 브리핑이, `⇧⌘B`는 보관함이 가져간다.
+    /// 자동 브리핑과 그 보관함·달력은 한 주제의 세 화면이라 같은 글자를 조합만 바꿔 쓴다.
     var shortcutModifiers: EventModifiers {
         switch self {
-        case .archive, .music: [.command, .shift]
+        case .archive: [.command, .shift]
         case .briefingCalendar: [.command, .option]
         default: .command
         }
@@ -499,23 +506,21 @@ enum AppSection: String, CaseIterable, Identifiable {
     /// pile of unrelated things; grouped by what the user is holding — a
     /// document, a recording or a photo, a file to convert — it reads as a menu.
     enum Group: String, CaseIterable, Identifiable {
-        case start = "시작"
-        case documents = "문서"
+        case start = "홈"
+        case documents = "파일"
         case media = "미디어"
-        case music = "음악"
-        case files = "변환"
-        case automation = "자동화"
+        case automation = "업무"
+        case preferences = "설정"
 
         var id: String { rawValue }
 
         var members: [AppSection] {
             switch self {
             case .start: [.overview]
-            case .documents: [.documents, .scan, .pdf, .print]
+            case .documents: [.documents, .scan, .pdf, .print, .compression, .convert]
             case .media: [.transcription, .audioCleanup, .cutout, .upscale]
-            case .music: [.music]
-            case .files: [.compression, .convert]
             case .automation: [.briefing, .archive, .briefingCalendar]
+            case .preferences: [.settings]
             }
         }
     }
@@ -530,7 +535,7 @@ enum AgentError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidNotionParent: "Notion 쓰기 대상 allowlist 검증에 실패했습니다."
+        case .invalidNotionParent: "Notion으로 내보낼 페이지가 정해져 있지 않습니다. ~/Library/Application Support/SeoulLocalAgent/notion-parent.txt에 그 페이지의 ID를 한 줄로 적어 주세요."
         case .invalidClassification: "로컬 모델의 분류 응답 형식이 안전 검증을 통과하지 못했습니다."
         case .cancelled: "사용자가 실행을 중지했습니다."
         case .processFailed(let message), .missingCredential(let message): message

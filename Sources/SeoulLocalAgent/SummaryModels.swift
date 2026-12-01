@@ -52,8 +52,12 @@ enum SummaryModelAPI {
 @MainActor
 final class SummaryModelCatalog: ObservableObject {
     @Published private(set) var models: [String] = []
+    /// Google AI Studio의 Gemini 모델 ID. 키가 있으면 API에서 받아 온다.
+    @Published private(set) var remoteModels: [String] = GoogleAIStudio.fallbackModels
+    @Published private(set) var hasRemoteKey = false
     @Published private(set) var isLoading = false
     @Published private(set) var error: String?
+    @Published private(set) var remoteError: String?
 
     func refresh() {
         guard !isLoading else { return }
@@ -62,6 +66,15 @@ final class SummaryModelCatalog: ObservableObject {
             defer { isLoading = false }
             do { models = try await SummaryModelAPI.list(); error = nil }
             catch { self.error = "로컬 모델 목록을 읽지 못했습니다: \(error.localizedDescription)" }
+            hasRemoteKey = GoogleAIStudio.hasKey
+            guard hasRemoteKey else { remoteError = nil; return }
+            do {
+                let listed = try await GoogleAIStudio.listModels()
+                if !listed.isEmpty { remoteModels = listed }
+                remoteError = nil
+            } catch {
+                remoteError = "Google AI Studio 모델 목록을 읽지 못했습니다: \(error.localizedDescription)"
+            }
         }
     }
 }

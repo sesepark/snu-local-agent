@@ -28,3 +28,6 @@ openclaw-workspace-state.json
 gmail-accounts.json
 soarm-console.json
 home-server.json
+
+# Notion 내보내기 대상 페이지 (기기마다 다름)
+notion-parent.txt

@@ -29,11 +29,14 @@ struct DocumentParsingService {
     }
 
     func parse(fileURL: URL, progress: @escaping @Sendable (String) async -> Void) async throws -> Result {
+        await progress("로컬 AI 작업 순서를 기다리고 있습니다.")
+        let permit = try await LocalModelCoordinator.shared.acquire("정밀 문서 인식")
+        defer { Task { await LocalModelCoordinator.shared.release(permit) } }
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             throw AgentError.processFailed("파일을 찾을 수 없습니다: \(fileURL.lastPathComponent)")
         }
         guard FileManager.default.isExecutableFile(atPath: Self.executable) else {
-            throw AgentError.processFailed("정밀 인식용 환경을 찾지 못했습니다. 터미널에서 `scripts/setup-docparse-env.sh`를 실행해 주세요.")
+            throw AgentError.processFailed("정밀 인식용 환경을 찾지 못했습니다. 터미널에서 `\(ProjectRoot.setupCommand("setup-docparse-env.sh"))`를 실행해 주세요.")
         }
         let outputDirectory = FileManager.default.temporaryDirectory
             .appending(path: "SeoulLocalAgent-Docparse-\(UUID().uuidString)", directoryHint: .isDirectory)

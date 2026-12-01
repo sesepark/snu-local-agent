@@ -30,7 +30,7 @@ extension AutomationController {
     }
 
     func chooseAudioForCleanup(startingAt directory: URL?) {
-        chooseFiles(title: "다듬을 녹음 선택", startingAt: directory) { cleanAudio($0) }
+        chooseFiles(title: "다듬을 녹음 선택", startingAt: directory) { self.cleanAudio($0) }
     }
 
     // MARK: - 화질 올리기
@@ -48,7 +48,7 @@ extension AutomationController {
     }
 
     func choosePhotosForUpscale(startingAt directory: URL?) {
-        chooseFiles(title: "키울 사진 선택", startingAt: directory) { upscalePhotos($0) }
+        chooseFiles(title: "키울 사진 선택", startingAt: directory) { self.upscalePhotos($0) }
     }
 
     // MARK: - 스캔 보정
@@ -71,7 +71,7 @@ extension AutomationController {
     }
 
     func choosePhotosForScan(startingAt directory: URL?) {
-        chooseFiles(title: "보정할 사진 선택", startingAt: directory) { correctScans($0) }
+        chooseFiles(title: "보정할 사진 선택", startingAt: directory) { self.correctScans($0) }
     }
 
     /// Twelve photographed pages are one handout, not twelve files, so the tool
@@ -125,7 +125,10 @@ extension AutomationController {
     /// be worse than the error it avoids.
     func convertFiles(_ urls: [URL]) {
         let allInputs = ConversionTarget.allCases.reduce(into: Set<String>()) { $0.formUnion($1.accepts) }
-        let candidates = ToolWorkspace.expand(urls, accepting: allInputs).files
+        // Wider than one batch: this walk covers every format, and `load` caps
+        // only after keeping what the chosen format takes.
+        let walked = ToolWorkspace.expand(urls, accepting: allInputs, limit: ToolWorkspace.batchLimit * 10)
+        let candidates = walked.files
         let extensions = Set(candidates.map { $0.pathExtension.lowercased() })
         if !extensions.contains(where: { conversionTarget.accepts.contains($0) }) {
             if let family = candidates.compactMap(ConversionFamily.of).first, family != conversionFamily {
@@ -137,7 +140,9 @@ extension AutomationController {
                 conversionTarget = match
             }
         }
-        convert.load(urls, worker: conversionWorker)
+        // The folders were just walked; `load` filters that list instead of
+        // walking them again.
+        convert.load(urls, worker: conversionWorker, expanded: walked)
     }
 
     func rerunConversion() {
@@ -145,13 +150,32 @@ extension AutomationController {
     }
 
     func chooseFilesForConversion(startingAt directory: URL?) {
-        chooseFiles(title: "바꿀 파일 선택", startingAt: directory) { convertFiles($0) }
+        chooseFiles(title: "바꿀 파일 선택", startingAt: directory) { self.convertFiles($0) }
     }
 
     // MARK: - 프린트
 
     func chooseFilesToPrint(startingAt directory: URL?) {
-        chooseFiles(title: "인쇄할 파일 선택", startingAt: directory) { printing.add($0) }
+        guard !printing.isSending else { return }
+        let panel = NSOpenPanel()
+        panel.title = "인쇄할 파일 선택"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = directory
+        // Return from the SwiftUI/accessibility action before presenting the panel.
+        // runModal() nests that action's run loop and can leave the chooser unresponsive.
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window) { [weak self] response in
+                guard response == .OK else { return }
+                self?.printing.add(panel.urls)
+            }
+        } else {
+            panel.begin { [weak self] response in
+                guard response == .OK else { return }
+                self?.printing.add(panel.urls)
+            }
+        }
     }
 
     /// 다른 화면의 결과를 프린터로 넘긴다. 화면도 함께 옮기는 이유는, 넘긴 뒤에 무엇이
@@ -161,6 +185,18 @@ extension AutomationController {
         guard !urls.isEmpty else { return }
         section = .print
         printing.add(urls)
+    }
+
+    func sendToTool(_ section: AppSection, urls: [URL]) {
+        guard let first = urls.first else { return }
+        self.section = section
+        switch section {
+        case .documents: recognizeDocument(fileURL: first)
+        case .pdf: pdfEditor.open(urls)
+        case .compression: compress(fileURLs: urls)
+        case .transcription: for url in urls { transcribe(fileURL: url) }
+        default: break
+        }
     }
 
     // MARK: - 개발용 실행 인자

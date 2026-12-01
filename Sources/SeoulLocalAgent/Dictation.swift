@@ -178,10 +178,7 @@ final class DictationController: NSObject, ObservableObject, AVAudioRecorderDele
 
     func start() {
         guard !isRecording, !isTranscribing else { return }
-        guard !isOtherWorkRunning() else {
-            errorMessage = "전사 또는 AI 정리가 실행 중입니다. 끝난 뒤에 받아쓰기를 사용해 주세요."
-            return
-        }
+
         errorMessage = nil
         Task { [weak self] in
             guard let self else { return }
@@ -241,8 +238,8 @@ final class DictationController: NSObject, ObservableObject, AVAudioRecorderDele
             do {
                 let result = try await TranscriptionService().transcribe(
                     url, asrModel: asrModel, diarization: .disabled,
-                    timestampMode: .none, language: language
-                ) { _ in }
+                    timestampMode: .none, language: language, interactive: true
+                ) { detail in await MainActor.run { self.status = detail } }
                 let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else {
                     self.status = "인식된 말이 없습니다."

@@ -5,7 +5,10 @@ import CryptoKit
 /// again unchanged can reuse the previous result instead of being sent to the model.
 enum SourceFingerprint {
     static func of(_ item: SourceItem) -> String {
-        of(subject: item.subject, body: item.body, timestamp: item.timestamp)
+        // Undated web notices use the fetch time. Fetching the same evidence
+        // again must not invalidate its classification on every retry.
+        of(subject: item.subject, body: item.body,
+           timestamp: item.source == "웹 공지" ? Date(timeIntervalSince1970: 0) : item.timestamp)
     }
 
     static func of(subject: String, body: String, timestamp: Date) -> String {
@@ -488,7 +491,7 @@ enum CarryForwardPolicy {
     static func unchangedItems(in collected: [SourceItem], alreadyCarried carried: [ClassifiedItem]) -> Set<String> {
         var fingerprints: [String: String] = [:]
         for item in carried {
-            guard let fingerprint = item.contentFingerprint else { continue }
+            guard item.confidence != 0, let fingerprint = item.contentFingerprint else { continue }
             fingerprints[item.trackingID] = fingerprint
         }
         guard !fingerprints.isEmpty else { return [] }

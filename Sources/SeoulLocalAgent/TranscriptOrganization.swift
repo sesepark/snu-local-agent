@@ -108,6 +108,8 @@ struct TranscriptOrganizationPreferencesStore {
 struct TranscriptOrganizer {
     var model = AppConfig.model
     var contextLength = 32_768
+    /// 한 번에 모델에 넣는 전사 글자 수의 상한.
+    var chunkLimit = Self.chunkCharacterLimit
     var session: URLSession = Self.sharedSession
     static let chunkCharacterLimit = 18_000
     private static let sharedSession: URLSession = {
@@ -136,20 +138,50 @@ struct TranscriptOrganizer {
         prompt: String,
         progress: @escaping @Sendable (String) async -> Void
     ) async throws -> String {
-        var configured = self
-        configured.contextLength = try await SummaryModelAPI.contextLength(for: model, session: session)
-        return try await configured.organizeValidated(transcript: transcript, detail: detail, prompt: prompt, progress: progress)
+        if GoogleAIStudio.isRemote(model) {
+            // 이 Mac의 GPU를 쓰지 않으므로 로컬 모델 대기열에 서지 않고, 내릴 모델도 없다.
+            // Gemini의 문맥은 강의 한 편을 통째로 담고도 남아, 구간을 나누지 않고 한 번에
+            // 정리한다 — 구간별 요약을 다시 합치는 단계가 없어 흐름이 끊기지 않는다.
+            var configured = self
+            configured.contextLength = 400_000
+            configured.chunkLimit = 150_000
+            do {
+                return try await configured.organizeValidated(transcript: transcript, detail: detail, prompt: prompt, progress: progress)
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+                throw error
+            }
+        }
+        let permit = try await LocalModelCoordinator.shared.acquire("AI 요약")
+        defer { Task { await LocalModelCoordinator.shared.release(permit) } }
+        // The model is unloaded before the permit goes, on every path. It used to stay
+        // for its five-minute keep-alive while a separate unload queued for a second
+        // permit — and a briefing queued earlier got that permit first, found this
+        // model in `api/ps`, and stopped the whole run.
+        do {
+            var configured = self
+            configured.contextLength = try await SummaryModelAPI.contextLength(for: model, session: session)
+            let notes = try await configured.organizeValidated(transcript: transcript, detail: detail, prompt: prompt, progress: progress)
+            await BriefingInferenceSafety.unload(model: model, session: session)
+            return notes
+        } catch {
+            await BriefingInferenceSafety.unload(model: model, session: session)
+            // `URLSession` reports a cancelled task as `URLError.cancelled`, which the
+            // screen took for a failure: 중단 ended with "AI 정리에 실패했습니다".
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            throw error
+        }
     }
 
     private func organizeValidated(transcript: TranscriptRun, detail: TranscriptOrganizationDetail, prompt: String,
                                   progress: @escaping @Sendable (String) async -> Void) async throws -> String {
         // Budget conservatively for Korean tokens, the system prompt and output.
-        let inputLimit = max(1_000, min(Self.chunkCharacterLimit, (contextLength - 6_000) / 2))
+        let inputLimit = max(1_000, min(chunkLimit, (contextLength - 6_000) / 2))
         let chunks = Self.chunks(for: transcript, limit: inputLimit)
         var notes: [String] = []
         for (index, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
-            await progress("구간 \(index + 1)/\(chunks.count) 핵심 정리 중 · \(model)")
+            await progress("구간 \(index + 1)/\(chunks.count) 핵심 정리 중 · \(Self.displayName(model))")
             let budget = chunks.count > 1 ? min(1_000, contextLength / 24) : min(4_500, contextLength / 3)
             notes.append(try await generate(system: systemPrompt(prompt: prompt, detail: detail), input: chunk, prediction: budget))
         }
@@ -177,17 +209,9 @@ struct TranscriptOrganizer {
         return level[0]
     }
 
-    func unload() async {
-        await Task.detached {
-            let body: [String: Any] = ["model": model, "keep_alive": 0]
-            var request = URLRequest(url: AppConfig.ollamaURL.appending(path: "api/generate"))
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-            request.timeoutInterval = 30
-            _ = try? await session.data(for: request)
-        }.value
-    }
+    /// `organize` already unloads while it holds the permit. Taking a second permit
+    /// here only queued behind other jobs and kept the 녹음 queue waiting.
+    func unload() async {}
 
     static func chunks(for transcript: TranscriptRun, limit: Int = chunkCharacterLimit) -> [String] {
         let units: [String]
@@ -257,7 +281,25 @@ struct TranscriptOrganizer {
         """
     }
 
+    /// AI 정리 단추의 도움말. 원격을 고른 경우 원문이 어디로 가는지를 단추에서도 말한다 —
+    /// 설정에만 적어 두면 단추를 누르는 순간에는 보이지 않는다.
+    static func actionHelp(_ model: String, subject: String) -> String {
+        GoogleAIStudio.isRemote(model)
+            ? "\(subject)를 Google AI Studio(\(GoogleAIStudio.modelID(model)))로 보내 정리합니다. 원문이 Google 서버로 전송됩니다."
+            : "\(subject)를 이 Mac의 로컬 모델로 정리해 대기열에 넣습니다"
+    }
+
+    /// 화면에 보일 모델 이름. 원격이면 어디로 가는지까지 말한다.
+    static func displayName(_ model: String) -> String {
+        GoogleAIStudio.isRemote(model) ? "Google AI Studio · \(GoogleAIStudio.modelID(model))" : model
+    }
+
     private func generate(system: String, input: String, prediction: Int) async throws -> String {
+        if GoogleAIStudio.isRemote(model) {
+            // 생각 토큰이 출력 한도를 함께 쓰는 모델이 있어 넉넉히 둔다. 실제로 쓴 만큼만 든다.
+            return try await GoogleAIStudio.generate(model: model, system: system, input: input,
+                                                     maxOutputTokens: max(prediction, 32_768))
+        }
         let payload: [String: Any] = [
             "model": model, "system": system, "prompt": input, "stream": false, "think": false,
             "keep_alive": "5m", "options": [

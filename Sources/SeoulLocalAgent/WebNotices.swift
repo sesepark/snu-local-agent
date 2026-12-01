@@ -122,6 +122,7 @@ struct WebNoticeConfiguration: Codable {
     }
 
     static func save(_ sites: [WebNoticeSite], url: URL = Self.url) throws {
+        try LocalFileStorage.validateExisting(Self.self, at: url)
         var seen = Set<String>()
         guard sites.allSatisfy({ seen.insert($0.id).inserted }) else {
             throw WebNoticeConfigurationError.duplicateAddress
@@ -150,8 +151,10 @@ struct WebNoticeConfiguration: Codable {
     /// would otherwise never reach a Mac that already has the file, so new
     /// entries are appended and the file is rewritten.
     static func load(url: URL = Self.url) -> [WebNoticeSite] {
-        if let data = try? Data(contentsOf: url),
-           let stored = try? JSONDecoder().decode(Self.self, from: data), !stored.sites.isEmpty {
+        let result = LocalFileStorage.loadJSON(Self.self, from: url)
+        if result.issue != nil { return [] }
+        if case .loaded(let stored) = result {
+            guard !stored.sites.isEmpty else { return [] }
             let known = Set(stored.sites.map(\.id))
             let added = WebNoticeCatalog.defaults.filter { !known.contains($0.id) }
             guard !added.isEmpty else { return stored.sites }
@@ -162,6 +165,10 @@ struct WebNoticeConfiguration: Codable {
         let configuration = Self(sites: WebNoticeCatalog.defaults)
         try? LocalFileStorage.write(try JSONEncoder().encode(configuration), to: url)
         return configuration.sites
+    }
+
+    static func loadIssue(url: URL = Self.url) -> String? {
+        LocalFileStorage.loadJSON(Self.self, from: url).issue
     }
 }
 
@@ -237,6 +244,7 @@ struct WebNoticeSource {
     private static let concurrency = 4
 
     var sites: [WebNoticeSite] = WebNoticeConfiguration.load()
+    var configurationIssue: String? = WebNoticeConfiguration.loadIssue()
     var storeURL: URL = WebNoticeSeenStore.url
 
     /// Reads every enabled board without touching the seen-set, so a structure
@@ -266,8 +274,9 @@ struct WebNoticeSource {
     /// one-time baseline: the store was written anyway, so the next real run
     /// believed it had already seen every post on every board and reported
     /// nothing. A run that promises to change nothing has to include this file.
-    func collect(persists: Bool = true) async -> SourceHarvest {
+    func collect(persists: Bool = true, stagesWrites: Bool = false) async -> SourceHarvest {
         let enabled = sites.filter(\.enabled)
+        if let configurationIssue { return SourceHarvest(items: [], warnings: ["웹 공지: " + configurationIssue]) }
         guard !enabled.isEmpty else { return SourceHarvest(items: []) }
         var store = WebNoticeSeenStore.load(url: storeURL)
         var items: [SourceItem] = []
@@ -291,7 +300,14 @@ struct WebNoticeSource {
                 store.record(entries, for: site)
             }
         }
-        if persists { store.save(url: storeURL) }
+        var writes: [HarvestWrite] = []
+        if persists || stagesWrites {
+            do {
+                try LocalFileStorage.validateExisting(WebNoticeSeenStore.self, at: storeURL)
+                let write = HarvestWrite(destination: storeURL, data: try JSONEncoder().encode(store))
+                if stagesWrites { writes = [write] } else { try write.commit() }
+            } catch { failures.append(error.localizedDescription) }
+        }
 
         var warnings: [String] = []
         if !baselined.isEmpty {
@@ -300,7 +316,7 @@ struct WebNoticeSource {
         if !failures.isEmpty {
             warnings.append("웹 공지: \(failures.count)곳을 읽지 못했습니다 (\(failures.prefix(3).joined(separator: " / "))).")
         }
-        return SourceHarvest(items: items, warnings: warnings)
+        return SourceHarvest(items: items, warnings: warnings, writes: writes)
     }
 
     /// A feed is preferred, but an auto-discovered one is not always a real feed:
@@ -498,7 +514,8 @@ enum HTMLNoticeExtractor {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard title.count >= 8, title.count <= 150 else { return }
             guard let url = URL(string: href, relativeTo: pageURL)?.absoluteURL,
-                  url.host == pageURL.host, seen.insert(url.absoluteString).inserted else { return }
+                  url.host == pageURL.host, belongsToBoard(url, pageURL: pageURL),
+                  seen.insert(url.absoluteString).inserted else { return }
             results.append(WebNoticeEntry(title: title, link: url, summary: "", published: nil))
         }
 
@@ -526,6 +543,24 @@ enum HTMLNoticeExtractor {
         }
         return results
     }
+
+    /// A post lives under its board: the board's own path with a query
+    /// (`/board/notice?bbsidx=…`), a path beneath it (`/notice/123`), or a sibling
+    /// page in the same directory (`/ptfol/pgm/index.do` → `view.do`). The site
+    /// menu also carries numeric ids — `/academics/undergraduate?deptidx=28` on
+    /// 농생대 — and appears before the list in the markup, so without this check
+    /// the menu filled the 40-entry cap and the board's real posts never arrived.
+    static func belongsToBoard(_ url: URL, pageURL: URL) -> Bool {
+        let board = pageURL.path.isEmpty ? "/" : pageURL.path
+        let path = url.path.isEmpty ? "/" : url.path
+        func directory(_ value: String) -> String {
+            value.hasSuffix("/") ? value : String(value[...(value.lastIndex(of: "/") ?? value.startIndex)])
+        }
+        if path == board { return true }
+        let boardPrefix = board.hasSuffix("/") ? board : board + "/"
+        if path.hasPrefix(boardPrefix) { return true }
+        return !path.hasSuffix("/") && directory(path) == directory(board)
+    }
 }
 
 extension String {
@@ -538,12 +573,31 @@ extension String {
     /// heavy to run over every anchor of nineteen pages.
     func decodingHTMLEntities() -> String {
         var value = self
-        for (entity, replacement) in [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""),
-                                      ("&apos;", "'"), ("&#39;", "'"), ("&nbsp;", " "), ("&middot;", "·"),
-                                      ("&hellip;", "…"), ("&ldquo;", "\u{201C}"), ("&rdquo;", "\u{201D}")] {
+        // `&amp;` goes last: decoding it first turned a literal "&amp;lt;" into "<".
+        for (entity, replacement) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""),
+                                      ("&apos;", "'"), ("&nbsp;", " "), ("&middot;", "·"),
+                                      ("&hellip;", "…"), ("&ldquo;", "\u{201C}"), ("&rdquo;", "\u{201D}"),
+                                      ("&lsquo;", "\u{2018}"), ("&rsquo;", "\u{2019}")] {
             value = value.replacingOccurrences(of: entity, with: replacement, options: .caseInsensitive)
         }
-        // Numeric references such as &#8226; still appear in a few board titles.
-        return value.replacingOccurrences(of: "&#(\\d+);", with: "", options: .regularExpression)
+        // Numeric references (&#183; &#8216; &#x27;) carry real title characters —
+        // the middle dot in "학사&#183;대학원" — so they are decoded, not dropped.
+        let matches = Self.numericReference.matches(in: value, range: NSRange(value.startIndex..., in: value))
+        for match in matches.reversed() {
+            guard let whole = Range(match.range, in: value) else { continue }
+            let scalar: UInt32?
+            if let decimal = Range(match.range(at: 1), in: value) {
+                scalar = UInt32(value[decimal])
+            } else if let hex = Range(match.range(at: 2), in: value) {
+                scalar = UInt32(value[hex].dropFirst(), radix: 16)
+            } else {
+                scalar = nil
+            }
+            let character = scalar.flatMap(Unicode.Scalar.init).map { String(Character($0)) } ?? ""
+            value.replaceSubrange(whole, with: character)
+        }
+        return value.replacingOccurrences(of: "&amp;", with: "&", options: .caseInsensitive)
     }
+
+    private static let numericReference = try! NSRegularExpression(pattern: "&#(?:(\\d{1,7})|([xX][0-9a-fA-F]{1,6}));")
 }

@@ -9,18 +9,18 @@ import UniformTypeIdentifiers
 /// lock rather than a plain captured array.
 final class DroppedURLs: @unchecked Sendable {
     private let lock = NSLock()
-    private var urls: [URL] = []
+    private var urls: [(Int, URL)] = []
 
-    func append(_ url: URL) {
+    func append(_ url: URL, at index: Int = 0) {
         lock.lock()
-        urls.append(url)
+        urls.append((index, url))
         lock.unlock()
     }
 
     var all: [URL] {
         lock.lock()
         defer { lock.unlock() }
-        return urls
+        return urls.sorted { $0.0 < $1.0 }.map(\.1)
     }
 }
 
@@ -35,12 +35,12 @@ func collectDroppedURLs(_ providers: [NSItemProvider]) async -> [URL] {
     await withCheckedContinuation { continuation in
         let group = DispatchGroup()
         let collected = DroppedURLs()
-        for provider in providers {
+        for (index, provider) in providers.enumerated() {
             group.enter()
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                 defer { group.leave() }
                 guard let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                collected.append(url)
+                collected.append(url, at: index)
             }
         }
         group.notify(queue: .main) { continuation.resume(returning: collected.all) }
@@ -222,73 +222,65 @@ struct DismissibleNote: View {
     }
 }
 
-/// The first thing in the body of every file tool.
-///
-/// 용량 줄이기 and 누끼 따기 each grew their own copy of this, and the two had
-/// drifted to different heights, different symbols and different wording for
-/// the same state. One component means a new tool cannot drift at all.
-struct ToolDropWell: View {
-    let symbol: String
-    let hint: String
-    let busyHint: String
-    let isBusy: Bool
+/// File import belongs to the toolbar; the entire workspace accepts drops and paste.
+private struct FileInputTarget: ViewModifier {
+    let isEnabled: Bool
     let onURLs: ([URL]) -> Void
-
     @State private var isTargeted = false
 
-    var body: some View {
-        VStack(spacing: Spacing.s) {
-            if isBusy {
-                ProgressView().controlSize(.small)
-            } else {
-                Image(systemName: symbol)
-                    .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(isTargeted ? AnyShapeStyle(Color.snuBlueLabel) : AnyShapeStyle(.tertiary))
+    func body(content: Content) -> some View {
+        content
+            .onDrop(of: [UTType.fileURL], isTargeted: $isTargeted) { providers in
+                guard isEnabled else { return false }
+                Task { @MainActor in
+                    let urls = await collectDroppedURLs(providers)
+                    guard isEnabled, !urls.isEmpty else { return }
+                    onURLs(urls)
+                }
+                return true
             }
-            Text(isBusy ? busyHint : hint)
-                .font(.callout)
-                .foregroundStyle(isBusy ? .secondary : .primary)
-        }
-        .frame(maxWidth: .infinity, minHeight: 110)
-        .multilineTextAlignment(.center)
-        .padding(Spacing.l)
-        .dropWell(isTargeted: isTargeted, enabled: !isBusy)
-        .onDrop(of: [UTType.fileURL], isTargeted: $isTargeted) { providers in
-            Task { @MainActor in
-                let urls = await collectDroppedURLs(providers)
-                guard !urls.isEmpty else { return }
-                onURLs(urls)
+            .filePasteTarget(isEnabled: isEnabled, onURLs: onURLs)
+            .overlay {
+                if isTargeted && isEnabled {
+                    RoundedRectangle(cornerRadius: Radius.panel)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
+                        .padding(6).allowsHitTesting(false).accessibilityHidden(true)
+                }
             }
-            return true
-        }
-        .accessibilityLabel(hint)
     }
 }
 
-struct QuickFolderBar: View {
-    let disabled: Bool
+extension View {
+    func fileInputTarget(isEnabled: Bool = true, onURLs: @escaping ([URL]) -> Void) -> some View {
+        modifier(FileInputTarget(isEnabled: isEnabled, onURLs: onURLs))
+    }
+}
+
+/// The primary click opens the picker; the arrow offers the existing folder shortcuts.
+struct FileSelectionMenu: View {
+    var title = "파일 선택…"
     var recent: URL?
     let choose: (URL?) -> Void
 
     var body: some View {
-        HStack(spacing: Spacing.s) {
-            Text("빠른 폴더").font(.caption).foregroundStyle(.secondary)
-            ForEach(QuickFolder.available) { folder in
-                Button(folder.title) { choose(folder.url) }
-                    .buttonStyle(.link)
-                    .font(.caption)
-                    .disabled(disabled)
-                    .help("\(folder.title) 폴더에서 바로 고릅니다")
+        Menu {
+            Button(title) { choose(nil) }
+            Divider()
+            Section("빠른 폴더") {
+                ForEach(QuickFolder.available) { folder in
+                    Button(folder.title) { choose(folder.url) }
+                }
+                if let recent {
+                    Button("최근 저장 폴더") { choose(recent) }.help(recent.path)
+                }
             }
-            if let recent {
-                Button("최근 저장 폴더") { choose(recent) }
-                    .buttonStyle(.link)
-                    .font(.caption)
-                    .disabled(disabled)
-                    .help(recent.path)
-            }
-            Spacer()
+        } label: {
+            Label(title, systemImage: "folder")
+        } primaryAction: {
+            choose(nil)
         }
+        .toolbarKeepsTitle()
+        .help("클릭하면 파일을 고릅니다. 화살표 메뉴에서 다운로드·바탕화면·최근 저장 폴더로 바로 이동합니다")
     }
 }
 
@@ -349,7 +341,18 @@ struct ToolStatusPanel: View {
             .glassPanel(Radius.card)
             .transition(.appCard)
         }
-        Text(model.status).font(.caption).foregroundStyle(.secondary)
+        LocalWorkCard()
+        HStack {
+            Text(model.status).font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            // 중단한 뒤에는 남은 것을, 실패만 있을 때는 실패한 것만 다시 돌린다. 끝난 파일은 다시 하지 않는다.
+            if model.canResume {
+                Button("남은 것 이어서") { model.resumeRemaining() }
+                    .help("중단했거나 실패한 파일만 처음 설정 그대로 이어서 처리합니다. 끝난 파일은 다시 하지 않습니다")
+            } else if model.failedCount > 0 {
+                Button("실패한 파일만 재시도") { model.retryFailed() }.disabled(model.isRunning)
+            }
+        }
         if let error = model.error {
             DismissibleError(message: error) { model.error = nil }
         }
@@ -435,10 +438,13 @@ struct ToolResultCard: View {
                 Text(job.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
             if job.isFailed || job.note != nil || !job.isFinished {
+                // 두 줄로 잘리는 긴 오류(LibreOffice 진단 등)도 끝까지 읽고 복사할 수 있게 한다.
                 Text(job.statusText)
                     .font(.caption2)
                     .foregroundStyle(job.isFailed ? Color.red : .secondary)
                     .lineLimit(2)
+                    .help(job.statusText)
+                    .textSelection(.enabled)
             }
             actions
         }
@@ -471,6 +477,7 @@ struct ToolResultCard: View {
                     Button("저장…", systemImage: "square.and.arrow.down") { model.save(job) }
                     Button("복사", systemImage: "doc.on.doc") { model.copy(job) }
                     Button("Finder에서 보기", systemImage: "folder") { model.reveal(job) }
+                    if let output = job.output { Divider(); ResultNextSteps(output: output) }
                     // 보정한 유인물이나 합친 PDF를 곧바로 집 프린터로. 프린터가 받을 수
                     // 있는 결과일 때만 나온다.
                     if let output = job.output, PrintPreparation.accepts(output) {
@@ -522,18 +529,12 @@ struct ToolResultCard: View {
 
 // MARK: - 화면 뼈대
 
-/// The body of every batch tool: drop well, quick folders, settings, status,
-/// then the grid. Only the settings panel differs between the four, which is
-/// exactly what this leaves to the caller.
+/// Shared file workspace: current progress, settings, results, then collapsed history.
 struct BatchToolScreen<Settings: View>: View {
     let section: AppSection
     @ObservedObject var model: BatchToolModel
-    let dropSymbol: String
-    let dropHint: String
-    let busyHint: String
     let emptyMessage: String
     let onURLs: ([URL]) -> Void
-    let choose: (URL?) -> Void
     var trailing: String = ""
     @ViewBuilder var settings: () -> Settings
 
@@ -541,14 +542,8 @@ struct BatchToolScreen<Settings: View>: View {
 
     var body: some View {
         WorkspaceScreen(title: section.title, subtitle: section.subtitle) {
-            ToolDropWell(
-                symbol: dropSymbol, hint: dropHint, busyHint: busyHint,
-                isBusy: model.isRunning, onURLs: onURLs
-            )
-            QuickFolderBar(disabled: model.isRunning, recent: model.lastSaveFolder, choose: choose)
-            settings()
             ToolStatusPanel(model: model, trailing: trailing)
-            ToolHistoryPanel(tool: model.name, isBusy: model.isRunning, retry: onURLs)
+            settings()
 
             if model.jobs.isEmpty {
                 EmptyResults(symbol: section.symbol, message: emptyMessage)
@@ -560,9 +555,24 @@ struct BatchToolScreen<Settings: View>: View {
                     }
                 }
             }
+            ToolHistoryPanel(tool: model.name, isBusy: model.isRunning, retry: onURLs)
         }
+        .fileInputTarget(isEnabled: !model.isRunning, onURLs: onURLs)
         .animation(.appContent, value: model.jobs.map(\.id))
         .animation(.appContent, value: model.error)
+        .confirmationDialog(
+            "파일 \(model.pendingLoad?.files.count ?? 0)개를 처리할까요?",
+            isPresented: Binding(
+                get: { model.pendingLoad != nil },
+                set: { if !$0 { model.cancelPendingLoad() } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("\(model.pendingLoad?.files.count ?? 0)개 모두 처리") { model.confirmPendingLoad() }
+            Button("취소", role: .cancel) { model.cancelPendingLoad() }
+        } message: {
+            Text((model.pendingLoad?.breakdown ?? "") + "\n\n폴더 안의 파일이 한꺼번에 들어왔습니다. 의도한 것이 맞는지 확인해 주세요.")
+        }
     }
 }
 
@@ -573,7 +583,7 @@ struct BatchToolScreen<Settings: View>: View {
 /// window. Putting that rule in one place is the only way five screens keep it.
 struct BatchToolToolbar<Primary: View, Extra: View>: ToolbarContent {
     @ObservedObject var model: BatchToolModel
-    let choose: () -> Void
+    let choose: (URL?) -> Void
     let rerun: () -> Void
     @ViewBuilder var extra: () -> Extra
     @ViewBuilder var primary: () -> Primary
@@ -606,7 +616,7 @@ struct BatchToolToolbar<Primary: View, Extra: View>: ToolbarContent {
         ToolbarItem { extra() }
         ToolbarSpacer(.flexible)
         ToolbarItem {
-            Button("파일 선택…", systemImage: "folder") { choose() }
+            FileSelectionMenu(recent: model.lastSaveFolder, choose: choose)
                 .disabled(model.isRunning)
                 .help("처리할 파일이나 폴더를 고릅니다")
         }
@@ -626,7 +636,7 @@ struct BatchToolToolbar<Primary: View, Extra: View>: ToolbarContent {
 extension BatchToolToolbar where Extra == EmptyView {
     init(
         model: BatchToolModel,
-        choose: @escaping () -> Void,
+        choose: @escaping (URL?) -> Void,
         rerun: @escaping () -> Void,
         @ViewBuilder primary: @escaping () -> Primary
     ) {
@@ -637,15 +647,24 @@ extension BatchToolToolbar where Extra == EmptyView {
 /// Opens the standard "pick files or folders" panel, pointed wherever the caller
 /// says. One function so the title and the multi-selection behaviour match.
 @MainActor
-func chooseFiles(title: String, startingAt directory: URL?, then handler: ([URL]) -> Void) {
+func chooseFiles(title: String, startingAt directory: URL?, then handler: @escaping ([URL]) -> Void) {
     let panel = NSOpenPanel()
     panel.title = title
     panel.canChooseDirectories = true
     panel.canChooseFiles = true
     panel.allowsMultipleSelection = true
     panel.directoryURL = directory
-    guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-    handler(panel.urls)
+    // Do not nest a modal run loop inside the toolbar/accessibility action.
+    // A sheet lets that action return before the chooser handles selection.
+    let completion: (NSApplication.ModalResponse) -> Void = { response in
+        guard response == .OK, !panel.urls.isEmpty else { return }
+        handler(panel.urls)
+    }
+    if let window = NSApp.keyWindow {
+        panel.beginSheetModal(for: window, completionHandler: completion)
+    } else {
+        panel.begin(completionHandler: completion)
+    }
 }
 
 /// The "사진 앱에서" primary action, shared by every tool that takes pictures.

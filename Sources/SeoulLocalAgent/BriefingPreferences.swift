@@ -9,9 +9,23 @@ import Foundation
 /// important or ignored senders anywhere in the app.
 struct BriefingPreferences: Codable, Equatable {
     /// Written in the first person because it is appended to the prompt as the
-    /// reader's own words. `briefing-eval.py` reads this same block out of this
-    /// file so the eval measures what the app actually sends.
+    /// reader's own words.
     static let defaultInstructions = """
+    나는 서울대학교 학생이다.
+    교수·조교·학사 행정의 직접 요청과 이미 약속하거나 신청한 일은 중요하게 본다.
+    장학금·장학생 안내는 내가 신청할 수 있고 신청 방법이나 기한이 적혀 있으면 할 일로 본다.
+    관심 분야의 포럼·특강·학술대회·모집처럼 내가 참가할 수 있는 기회는 한 단계 올려 본다. 참가 신청이 열려 있으면 할 일, 정보뿐이면 확인 항목이다.
+    관심 분야라도 회사 뉴스레터·제품 업데이트·홍보 메일은 기회가 아니므로 올리지 않고 기타로 제외한다.
+    그 밖의 수강·연구·인턴·취업·강연·행사 공지는 직접 요청이 없다면 확인 항목으로 둔다.
+    서비스 중단, 결제 실패, 데이터 손실, 보안 침해는 기타로 본다.
+    이용약관·개인정보 처리방침 개정 안내는 내가 해야 할 일이 적혀 있지 않으면 기타로 제외한다.
+    내 개인 프로젝트의 배포·빌드 실패 알림은 기타 항목이다. 쓰던 서비스가 실제로 멈췄다고 적혀 있을 때만 할 일이다.
+    일반 뉴스레터와 홍보 메일은 기타로 제외한다.
+    """
+
+    /// 1.2.0까지 공개판이 넣었던 기본 문구. 만든 사람의 전공과 관심 분야가 적혀 있었다.
+    /// 손대지 않은 경우에만 위의 일반 문구로 옮긴다.
+    static let previousDefaultInstructions = """
     나는 서울대학교 전기·정보공학부 학부생(25학번)이다.
     피지컬 AI와 로보틱스, 온디바이스 AI가 내 주 관심 분야다.
     교수·조교·학사 행정의 직접 요청과 이미 약속하거나 신청한 일은 중요하게 본다.
@@ -58,10 +72,10 @@ struct BriefingPreferences: Codable, Equatable {
     /// announcement in any other field. Kept as patterns rather than left to the
     /// prompt alone because "관심 분야" means nothing to a model that cannot see
     /// which fields are meant, and because the promotion should be reproducible.
-    static let defaultInterests = [
-        "피지컬 ai", "physical ai", "embodied ai", "로보틱스", "robotics", "로봇",
-        "휴머노이드", "humanoid", "자율주행", "온디바이스", "on-device", "임베디드 ai", "ai 반도체",
-    ]
+    ///
+    /// 비어 있는 것이 기본값이다. 관심 분야는 사람마다 다르고, 설정 › 분류 기준에서 한 줄에
+    /// 하나씩 적으면 그때부터 반영된다.
+    static let defaultInterests: [String] = []
 
     var userInstructions: String = Self.defaultInstructions
     var academicInstructions: String = Self.defaultAcademicInstructions
@@ -95,7 +109,8 @@ struct BriefingPreferences: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let stored = try container.decodeIfPresent(String.self, forKey: .userInstructions)
-        userInstructions = stored == Self.legacyDefaultInstructions ? Self.defaultInstructions : (stored ?? Self.defaultInstructions)
+        userInstructions = stored == Self.legacyDefaultInstructions || stored == Self.previousDefaultInstructions
+            ? Self.defaultInstructions : (stored ?? Self.defaultInstructions)
         academicInstructions = try container.decodeIfPresent(String.self, forKey: .academicInstructions) ?? Self.defaultAcademicInstructions
         ignoredPatterns = try container.decodeIfPresent([String].self, forKey: .ignoredPatterns) ?? []
         importantPatterns = try container.decodeIfPresent([String].self, forKey: .importantPatterns) ?? []

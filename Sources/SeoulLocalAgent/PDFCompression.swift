@@ -206,8 +206,22 @@ struct PDFCompressor: FileCompressor {
         for index in 1 ... document.numberOfPages {
             guard let page = document.page(at: index) else { continue }
             var box = page.getBoxRect(.mediaBox)
-            context.beginPage(mediaBox: &box)
-            context.drawPDFPage(page)
+            let quarterTurns = ((Int(page.rotationAngle) % 360) + 360) % 360 / 90
+            if quarterTurns == 0 {
+                context.beginPage(mediaBox: &box)
+                context.drawPDFPage(page)
+            } else {
+                // The new page has no `/Rotate`, so the turn goes into the
+                // drawing; otherwise a sideways-stored scan comes out sideways.
+                var upright = CGRect(origin: .zero, size: quarterTurns % 2 == 0
+                    ? box.size : CGSize(width: box.height, height: box.width))
+                context.beginPage(mediaBox: &upright)
+                context.saveGState()
+                context.concatenate(page.getDrawingTransform(.mediaBox, rect: upright, rotate: 0, preserveAspectRatio: true))
+                context.clip(to: box)
+                context.drawPDFPage(page)
+                context.restoreGState()
+            }
             context.endPage()
         }
         filter.remove(from: context)
@@ -227,25 +241,14 @@ struct PDFCompressor: FileCompressor {
         let scale = dpi / 72
         for index in 0 ..< document.pageCount {
             guard let page = document.page(at: index) else { continue }
-            let bounds = page.bounds(for: .mediaBox)
-            let width = max(1, Int((bounds.width * scale).rounded()))
-            let height = max(1, Int((bounds.height * scale).rounded()))
-            guard let bitmap = CGContext(
-                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-            ) else { continue }
-            // PDF pages assume paper, so anything not drawn has to read as white
-            // rather than as the bitmap's default black.
-            bitmap.setFillColor(CGColor(gray: 1, alpha: 1))
-            bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            bitmap.scaleBy(x: scale, y: scale)
-            bitmap.translateBy(x: -bounds.minX, y: -bounds.minY)
-            page.draw(with: .mediaBox, to: bitmap)
-            guard let raw = bitmap.makeImage(),
+            // Drawn upright at the size a viewer shows, so the rebuilt page
+            // needs no `/Rotate` of its own. Sizing the bitmap from the raw box
+            // turned every 90° scan page into a blank one.
+            guard let raw = PDFPageRenderer.render(page, scale: scale),
                   let jpeg = Self.jpegRoundTrip(raw, quality: quality) else { continue }
-            var box = bounds
+            var box = CGRect(origin: .zero, size: PDFPageRenderer.displayedSize(of: page))
             context.beginPage(mediaBox: &box)
-            context.draw(jpeg, in: bounds)
+            context.draw(jpeg, in: box)
             context.endPage()
         }
         context.closePDF()

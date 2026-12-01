@@ -1,7 +1,7 @@
 import Foundation
 
 struct StateStore {
-    private let directory: URL
+    let directory: URL
     private let url: URL
 
     init(directory customDirectory: URL? = nil) {
@@ -13,26 +13,40 @@ struct StateStore {
     var debugPath: String { url.path }
 
     func load() -> PersistentState {
-        guard let data = try? Data(contentsOf: url), let state = try? JSONDecoder().decode(PersistentState.self, from: data) else { return PersistentState() }
-        return state
+        loadResult.value(or: PersistentState())
     }
 
+    var loadResult: LocalFileStorage.LoadResult<PersistentState> { LocalFileStorage.loadJSON(PersistentState.self, from: url) }
+
     func save(_ state: PersistentState) throws {
+        try LocalFileStorage.validateExisting(PersistentState.self, at: url)
         var stored = state
         // The state file is a checkpoint, not an archive: keep it bounded and
         // never let it accumulate the raw message bodies it was summarising.
         stored.dailyBriefings = PersistentState.pruned(state.dailyBriefings)
             .mapValues { $0.withoutSourceBodies() }
         stored.lastError = state.lastError.map { String($0.prefix(400)) }
-        try LocalFileStorage.write(try JSONEncoder().encode(stored), to: url)
+        try LocalFileStorage.writeJSON(stored, to: url)
     }
 }
 
+/// 브리핑을 내보낼 수 있는 Notion 페이지 하나.
+///
+/// 페이지 ID는 사람마다 다르므로 소스에 두지 않고 `GmailAccountStore`와 같은 규칙으로 이 기기
+/// 안의 파일(`notion-parent.txt`, 한 줄)에만 둔다. 파일이 없으면 내보내기는 어디에도 쓰지 않고
+/// 멈춘다. 쓰는 쪽(`NotionWriter`)은 매번 이 값과 다시 대조한다.
 enum NotionParentPolicy {
-    static let allowedParentID = "3b8b3e65-af46-8037-aa2f-e625ef9f5662"
+    static func allowedParentID(directory: URL? = nil) -> String {
+        let root = directory ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appending(path: "Library/Application Support/SeoulLocalAgent", directoryHint: .isDirectory)
+        let text = (try? String(contentsOf: root.appending(path: "notion-parent.txt"), encoding: .utf8)) ?? ""
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
 
-    static func allowsWrite(parentID: String) -> Bool {
-        parentID.lowercased() == allowedParentID
+    static var allowedParentID: String { allowedParentID() }
+
+    static func allowsWrite(parentID: String, allowed: String = allowedParentID) -> Bool {
+        !allowed.isEmpty && parentID.lowercased() == allowed
     }
 }
 
@@ -136,15 +150,31 @@ struct NotionWriter {
 }
 
 struct BriefingService {
+    var onlySources: Set<String>? = nil
     private let gmail = GmailSource()
     private let slack = SlackSource()
     private let iMessage = IMessageSource()
     private let calendar = CalendarSource()
     private let classifier = LocalClassifier()
     private let writer = NotionWriter()
-    private let store = StateStore()
-    private let archiveStore = BriefingArchiveStore()
-    private let preferenceStore = BriefingPreferencesStore()
+    private let store: StateStore
+    private let archiveStore: BriefingArchiveStore
+    private let preferenceStore: BriefingPreferencesStore
+    private let collectOverride: (@Sendable () async throws -> [BriefingHarvestRecord])?
+    private let classifyOverride: (@Sendable ([SourceItem]) async throws -> [ClassifiedItem])?
+
+    init(directory: URL? = nil,
+         collect: (@Sendable () async throws -> [BriefingHarvestRecord])? = nil,
+         classify: (@Sendable ([SourceItem]) async throws -> [ClassifiedItem])? = nil) {
+        store = StateStore(directory: directory)
+        archiveStore = BriefingArchiveStore(directory: directory)
+        preferenceStore = BriefingPreferencesStore(directory: directory)
+        collectOverride = collect; classifyOverride = classify
+    }
+
+    private func unloadClassifier() async {
+        if classifyOverride == nil { await classifier.unload() }
+    }
 
     func markdownPreview(_ briefing: DailyBriefing) -> String { writer.preview(briefing) }
 
@@ -160,26 +190,19 @@ struct BriefingService {
         return url
     }
 
-    private struct SourceCollection {
-        let checkpointKey: String
-        let sourceName: String
-        let items: [SourceItem]
-        var warnings: [String] = []
-        let errorMessage: String?
-
-        /// A source that only partially succeeded must not advance its checkpoint,
-        /// or the items it failed to read would never be collected again.
-        var isComplete: Bool { errorMessage == nil && warnings.isEmpty }
-    }
+    typealias SourceCollection = BriefingHarvestRecord
 
     private func collectSafely(
         checkpointKey: String,
         sourceName: String,
         operation: @escaping @Sendable () async throws -> SourceHarvest
     ) async -> SourceCollection {
+        if let onlySources, !onlySources.contains(sourceName) {
+            return SourceCollection(checkpointKey: checkpointKey, sourceName: sourceName, items: [], errorMessage: nil)
+        }
         do {
             let harvest = try await operation()
-            return SourceCollection(checkpointKey: checkpointKey, sourceName: sourceName, items: harvest.items, warnings: harvest.warnings, errorMessage: nil)
+            return SourceCollection(checkpointKey: checkpointKey, sourceName: sourceName, items: harvest.items, warnings: harvest.warnings, errorMessage: nil, writes: harvest.writes, checkpoints: harvest.checkpoints)
         } catch {
             return SourceCollection(checkpointKey: checkpointKey, sourceName: sourceName, items: [], errorMessage: "\(sourceName): \(error.localizedDescription)")
         }
@@ -194,7 +217,11 @@ struct BriefingService {
     /// shadow run silently re-analysed everything. Notion is no longer part of
     /// a run at all; it is an export the reader asks for from the 보관함.
     func run(range: CollectionRange, persists: Bool = true, progress: @escaping @Sendable (RunPhase, String, Int?) async -> Void) async throws -> DailyBriefing {
-        let state = store.load()
+        if let issue = store.loadResult.issue { throw AgentError.processFailed(issue) }
+        if let issue = archiveStore.loadResult.issue { throw AgentError.processFailed(issue) }
+        var state = store.load()
+        let recovery = HarvestRecoveryStore(directory: store.directory)
+        let recovered = try recovery.load()
         let now = Date()
         // No checkpoint yet means the last run was a manual re-review, which still
         // read everything up to the moment it finished. Start from that instead of
@@ -203,8 +230,14 @@ struct BriefingService {
         let floor = Calendar.current.date(byAdding: .day, value: -30, to: now)!
         let initial = max(state.lastSuccessAt ?? Calendar.current.date(byAdding: .day, value: -7, to: now)!, floor)
         let manualSince = range.days.flatMap { Calendar.current.date(byAdding: .day, value: -$0, to: now) }
-        let gmailSince = manualSince ?? state.checkpoints["gmail"] ?? initial
+        // The thirty-day floor applies to a stored cursor too. A Gmail cursor that
+        // stopped advancing once kept every later run asking for the whole window
+        // since 9월 6일 — past the search cap, and so never able to advance again.
+        let gmailSince = manualSince ?? max(state.checkpoints["gmail"] ?? initial, floor)
         let slackSince = manualSince ?? state.checkpoints["slack"] ?? initial
+        let gmailAccountCheckpoints = range.days == nil
+            ? state.checkpoints.filter { $0.key.hasPrefix("gmail:") }.mapValues { max($0, floor) }
+            : [:]
         do {
             await progress(.collecting, """
             1/4 · 새 항목 수집 중 (이 단계에서는 모델 RAM이 아직 증가하지 않습니다.)
@@ -216,26 +249,33 @@ struct BriefingService {
             • 웹 공지: 등록한 학교 공지 게시판의 새 글 확인
             """, nil)
             let iMessageSince = manualSince ?? state.checkpoints["imessage"] ?? initial
-            async let gmailResult = collectSafely(checkpointKey: "gmail", sourceName: "Gmail") { try await gmail.collect(since: gmailSince) }
+            let results: [SourceCollection]
+            if let collectOverride { results = try await collectOverride() }
+            else {
+            async let gmailResult = collectSafely(checkpointKey: "gmail", sourceName: "Gmail") { try await gmail.collect(since: gmailSince, accountCheckpoints: gmailAccountCheckpoints) }
             async let slackResult = collectSafely(checkpointKey: "slack", sourceName: "Slack") { try await slack.collect(since: slackSince) }
             async let iMessageResult = collectSafely(checkpointKey: "imessage", sourceName: "메시지") { SourceHarvest(items: try await iMessage.collect(since: iMessageSince)) }
             // Public pages only, so this one needs no checkpoint: a post is new when
             // its URL has not been seen before, which the source tracks itself.
             async let webResult = collectSafely(checkpointKey: "web", sourceName: "웹 공지") {
-                await WebNoticeSource().collect(persists: persists)
+                await WebNoticeSource().collect(persists: false, stagesWrites: persists)
             }
             // The token is the only credential here and the seen-set is the source's
             // own, so like the boards this one needs no checkpoint: an announcement is
             // new when its id has not been seen, and an assignment reappears on its
             // own schedule (처음 · D-3 · D-1).
             async let etlResult = collectSafely(checkpointKey: "etl", sourceName: SourceName.etl) {
-                await ETLSource().collect(persists: persists)
+                await ETLSource().collect(persists: false, stagesWrites: persists)
             }
             let calendarEnd = Calendar.current.date(byAdding: .day, value: 14, to: now)!
             async let calendarResult = collectSafely(checkpointKey: "calendar", sourceName: "캘린더") {
                 SourceHarvest(items: try calendar.collect(upcomingFrom: Calendar.current.startOfDay(for: now), through: calendarEnd))
             }
-            let collections = await [gmailResult, slackResult, iMessageResult, calendarResult, etlResult, webResult]
+            results = await [gmailResult, slackResult, iMessageResult, calendarResult, etlResult, webResult]
+            }
+            let fresh = results.filter { onlySources == nil || onlySources!.contains($0.sourceName) }
+            var collections = HarvestRecoveryStore.merging(previous: recovered.filter { onlySources == nil || onlySources!.contains($0.sourceName) }, fresh: fresh)
+            if persists { try recovery.save(collections + recovered.filter { old in !collections.contains { $0.checkpointKey == old.checkpointKey } }) }
             let collected = collections.flatMap(\.items)
             try Task.checkCancellation()
             let preferences = preferenceStore.load()
@@ -287,7 +327,14 @@ struct BriefingService {
             // A second run on the same day must not re-analyse what the first run
             // already classified, only what is new or has changed since.
             let sameDayItems = state.dailyBriefings[dateKey]?.items ?? []
-            let unchanged = CarryForwardPolicy.unchangedItems(in: grouped, alreadyCarried: carried + sameDayItems)
+            let analysisContext = try BriefingAnalysisCache.context(preferences: preferences, corrections: correctionBlock, day: dateKey)
+            let currentByID = Dictionary(grouping: grouped, by: { $0.stableID ?? $0.id })
+            let cached = collections.compactMap(\.analysis).filter { $0.context == analysisContext }.flatMap(\.items).filter { item in
+                item.confidence != 0 && currentByID[item.trackingID]?.contains {
+                    item.contentFingerprint == SourceFingerprint.of($0)
+                } == true
+            }
+            let unchanged = CarryForwardPolicy.unchangedItems(in: grouped, alreadyCarried: carried + sameDayItems + cached)
             var pending = grouped.filter { !unchanged.contains($0.id) }
             // `academicObligation` did not exist in older checkpoints. Merely adding
             // the new prompt would leave those rows frozen forever because incremental
@@ -322,19 +369,32 @@ struct BriefingService {
             // A source missing from the preferred order must still be classified.
             let orderedSources = SourceName.ordered.filter { sourceGroups[$0] != nil }
                 + sourceGroups.keys.filter { !SourceName.ordered.contains($0) }.sorted()
-            var classified: [ClassifiedItem] = []
+            var classified: [ClassifiedItem] = cached
             var analysisFailures: [String] = []
+            var failedSources = Set<String>()
+            func classifySources(_ session: ClassificationSession?) async throws {
             for source in orderedSources where sourceGroups[source]?.isEmpty == false {
                 try Task.checkCancellation()
                 let items = sourceGroups[source] ?? []
-                await progress(.classifying, "2/4 · \(source) \(items.count)개를 분류하고 한국어 브리핑 문장까지 한 번에 만들고 있습니다.", nil)
+                await progress(.classifying, "2/4 · \(source) \(items.count)개를 분류하고 한국어 브리핑 문장까지 한 번에 만들고 있습니다.\n사용 모델: \(AppConfig.model)", nil)
+                // Commit successful batches to this run independently. Previously
+                // an error in the last batch discarded every earlier answer for
+                // the source, repeatedly redoing the same work on the next run.
+                let batchSize = AppConfig.classificationBatchSize
+                for offset in stride(from: 0, to: items.count, by: batchSize) {
+                let batch = Array(items[offset..<min(offset + batchSize, items.count)])
                 do {
-                    var sourceClassified = try await classifier.classify(
-                        items,
+                    var sourceClassified: [ClassifiedItem]
+                    if let classifyOverride { sourceClassified = try await classifyOverride(batch) }
+                    else {
+                    sourceClassified = try await classifier.classify(
+                        batch,
                         userInstructions: preferences.userInstructions,
                         academicInstructions: preferences.academicInstructions,
-                        corrections: correctionBlock
+                        corrections: correctionBlock,
+                        session: session
                     )
+                    }
                     sourceClassified = sourceClassified.map { item in
                         guard preferenceResult.importantIDs.contains(item.id) else { return item }
                         var important = item
@@ -347,14 +407,46 @@ struct BriefingService {
                         stamped.bodyExcerpt = ClassifiedItem.excerpt(of: item.sourceItem.body)
                         return stamped
                     }
-                    classified += BriefingQualityGate.normalized(sourceClassified, preferences: preferences)
+                    let normalized = BriefingQualityGate.normalized(sourceClassified, preferences: preferences)
+                    classified += normalized
+                    if persists {
+                        for index in collections.indices where collections[index].sourceName == source {
+                            let old = collections[index].analysis
+                            let previous = old?.context == analysisContext ? old!.items : []
+                            let saved = Dictionary(grouping: normalized + previous, by: \.trackingID).compactMap { $0.value.first }
+                            collections[index].analysis = BriefingAnalysisCache(context: analysisContext, items: saved)
+                        }
+                        do {
+                            try recovery.save(collections + recovered.filter { old in !collections.contains { $0.checkpointKey == old.checkpointKey } })
+                        } catch {
+                            throw LocalInferenceStop(message: "완료한 분류 배치를 복구 기록에 저장하지 못해 중단했습니다: \(error.localizedDescription)")
+                        }
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let stop as LocalInferenceStop {
+                    // Leave all receipts/checkpoints pending on a device failure.
+                    throw stop
                 } catch {
+                    failedSources.insert(source)
                     // One source must not erase useful results from the others.
                     analysisFailures.append("\(source) 분류: \(error.localizedDescription)")
+                    break
+                }
                 }
             }
+            }
+            // One hold on the model for the whole run: checked once, kept warm between
+            // batches, and unloaded before the permit goes — even on failure or 중지.
+            // Only when the model has something it can read: a run whose new items all
+            // fail the evidence gate gets the deterministic fallback and loads nothing.
+            if classifyOverride == nil, pending.contains(where: { InboxEvidenceGate.isUsable($0.body) }) {
+                try await classifier.withSession { session in try await classifySources(session) }
+            } else {
+                try await classifySources(nil)
+            }
             guard !classified.isEmpty || pending.isEmpty else {
-                throw AgentError.processFailed("수집 항목의 로컬 분류에 모두 실패했습니다. 원본은 변경하지 않았습니다.")
+                throw AgentError.processFailed("수집 항목의 로컬 분류에 모두 실패했습니다. 수집 원본은 보존해 다음 실행에서 복구합니다.\n" + analysisFailures.joined(separator: "\n"))
             }
             classified = ClassifiedIncidentMerger.merge(classified)
             // A source that already knows the deadline overrules the model's reading
@@ -370,44 +462,94 @@ struct BriefingService {
             daily.items = Array(Dictionary(grouping: classified + daily.items, by: \.trackingID).compactMap { $0.value.first })
             // Report collection status, including a genuine zero or a failed
             // source, rather than only the items that survived classification.
-            daily.sourceCounts = Dictionary(uniqueKeysWithValues: collections.map { ($0.sourceName, $0.items.count) })
+            daily.sourceCounts.merge(Dictionary(uniqueKeysWithValues: collections.map { ($0.sourceName, $0.items.count) })) { _, fresh in fresh }
             daily.updatedAt = now
             // The report used to claim "마지막 성공 시점 이후" no matter what was selected.
             let effectiveSince = min(gmailSince, slackSince, iMessageSince)
             daily.collectionRange = "\(range.rawValue) · \(effectiveSince.formatted(date: .abbreviated, time: .shortened)) 이후"
             daily.expiredCarryOverCount = expiredCarryOverCount
             daily.staleCarryOverCount = staleCarryOverCount
-            daily.failures = collections.compactMap(\.errorMessage) + collections.flatMap(\.warnings) + analysisFailures
+            let retainedFailures = onlySources == nil ? [] : daily.failures.filter { message in !collections.contains { message.hasPrefix($0.sourceName) } }
+            daily.failures = retainedFailures + collections.compactMap(\.errorMessage) + collections.flatMap(\.warnings) + analysisFailures
             if !persists {
-                await classifier.unload()
+                await unloadClassifier()
                 return daily
             }
-            var nextState = state
-            nextState.dailyBriefings[dateKey] = daily
+            // Start from what is on disk now, not from the copy read when the run
+            // began: 다시 분석 or a Notion export may have written since, and saving
+            // the old copy silently undid it. A file that has since become unreadable
+            // is never replaced by an empty state; a missing one falls back to this
+            // run's own copy.
+            var nextState: PersistentState
+            switch store.loadResult {
+            case .loaded(let current): nextState = current
+            case .missing: nextState = state
+            case .damaged(let issue): throw AgentError.processFailed(issue)
+            }
+            nextState.dailyBriefings[dateKey] = Self.reconciled(
+                daily, startedFrom: state.dailyBriefings[dateKey], onDisk: nextState.dailyBriefings[dateKey]
+            )
             // Recorded for every range, not only the incremental one. A manual
             // "최근 3일 재검토" also read that source cleanly up to now, so the next
             // incremental run should resume from here; skipping it was what left
             // the checkpoints permanently empty and every run re-reading the same
             // window. A source that only partly succeeded still does not advance.
-            for collection in collections where collection.isComplete {
+            let startingCursors = ["gmail": gmailSince, "slack": slackSince, "imessage": iMessageSince]
+            for collection in collections where nextState.checkpoints[collection.checkpointKey] == nil {
+                nextState.checkpoints[collection.checkpointKey] = startingCursors[collection.checkpointKey] ?? initial
+            }
+            for collection in collections where collection.isComplete && !failedSources.contains(collection.sourceName) {
                 nextState.checkpoints[collection.checkpointKey] = max(nextState.checkpoints[collection.checkpointKey] ?? now, now)
+            }
+            for collection in collections where !failedSources.contains(collection.sourceName) {
+                for (key, value) in collection.checkpoints ?? [:] { nextState.checkpoints[key] = value }
             }
             nextState.lastSuccessAt = now
             nextState.lastError = nil
             try store.save(nextState)
+            state = nextState
+            // Receipts can be replayed after a crash; never discard the journal
+            // until both the briefing and collector acknowledgements are durable.
+            for collection in collections where !failedSources.contains(collection.sourceName) {
+                for write in collection.writes { try write.commit() }
+            }
+            try recovery.save(collections.filter { failedSources.contains($0.sourceName) } + recovered.filter { old in !collections.contains { $0.checkpointKey == old.checkpointKey } })
             await progress(.writing, "4/4 · 보관함에 저장했습니다. 로컬 모델 메모리를 해제하고 있습니다.", nil)
-            await classifier.unload()
+            await unloadClassifier()
             return daily
         } catch is CancellationError {
-            await classifier.unload()
+            await unloadClassifier()
             throw AgentError.cancelled
         } catch {
-            await classifier.unload()
-            var failed = state
-            failed.lastError = error.localizedDescription
-            try? store.save(failed)
+            await unloadClassifier()
+            // Never an empty state over a file that could not be read.
+            if persists {
+                var failed: PersistentState?
+                switch store.loadResult {
+                case .loaded(let current): failed = current
+                case .missing: failed = state
+                case .damaged: failed = nil
+                }
+                if var failed {
+                    failed.lastError = error.localizedDescription
+                    try? store.save(failed)
+                }
+            }
             throw error
         }
+    }
+
+    /// Today's briefing as this run writes it, keeping what changed on disk while
+    /// the run was going: an item 다시 분석 replaced, and the Notion address an
+    /// export recorded. Everything else is this run's.
+    static func reconciled(_ daily: DailyBriefing, startedFrom start: DailyBriefing?, onDisk disk: DailyBriefing?) -> DailyBriefing {
+        guard let disk else { return daily }
+        var result = daily
+        let before = Dictionary((start?.items ?? []).map { ($0.trackingID, $0) }, uniquingKeysWith: { first, _ in first })
+        let editedDuringRun = disk.items.filter { before[$0.trackingID] != $0 }
+        result.items = Array(Dictionary(grouping: editedDuringRun + daily.items, by: \.trackingID).compactMap { $0.value.first })
+        if let url = disk.notionURL { result.notionURL = url }
+        return result
     }
 
     static func dateKey(_ date: Date) -> String {

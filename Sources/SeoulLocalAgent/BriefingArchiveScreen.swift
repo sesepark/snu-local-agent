@@ -62,7 +62,9 @@ struct BriefingArchiveView: View {
                 Button("Notion으로 내보내기", systemImage: "arrow.up.forward.square") {
                     Task { await model.exportToNotion() }
                 }
-                .disabled(model.selectedDay == nil || model.isExporting)
+                // 실행 중에는 내보내지 않는다. 실행은 끝날 때 `state.json`을 한 번 쓰고,
+                // 그 사이에 기록한 Notion 주소는 그 쓰기에 덮일 수 있다.
+                .disabled(model.selectedDay == nil || model.isExporting || controller.isRunning)
                 if let url = model.notionURL {
                     Button("내보낸 Notion 페이지 열기", systemImage: "safari") { NSWorkspace.shared.open(url) }
                 }
@@ -203,7 +205,7 @@ struct BriefingArchiveView: View {
         // 기타 is the tray of things the pipeline set aside; showing an empty
         // heading for it every day would be three lines of nothing.
         if !all.isEmpty || bucket != .other {
-            GroupBox {
+            OverviewSection {
                 if all.isEmpty {
                     Text(model.isSearching ? "검색과 일치하는 항목이 없습니다." : bucket.emptyText)
                         .font(.callout)
@@ -214,7 +216,7 @@ struct BriefingArchiveView: View {
                     VStack(spacing: 0) {
                         ForEach(Array(visible.entries.enumerated()), id: \.element.id) { index, entry in
                             if index > 0 { Divider() }
-                            BriefingEntryRow(entry: entry, model: model, showsDate: model.isSearching)
+                            BriefingEntryRow(entry: entry, model: model, showsDate: model.isSearching, isBriefingRunning: controller.isRunning)
                         }
                         // The cap is what makes this a briefing rather than a
                         // second inbox, so the rest stays one click away instead
@@ -366,6 +368,9 @@ private struct BriefingEntryRow: View {
     let entry: BriefingArchiveModel.Entry
     @ObservedObject var model: BriefingArchiveModel
     let showsDate: Bool
+    /// 인박스 정리가 도는 동안에는 다시 분석하지 않는다. 같은 모델 차례를 두고 기다리게
+    /// 될 뿐 아니라, 실행이 끝나며 쓰는 `state.json`과 같은 파일을 고치기 때문이다.
+    var isBriefingRunning = false
 
     @State private var note = ""
     @State private var showsWholeBody = false
@@ -552,7 +557,7 @@ private struct BriefingEntryRow: View {
                     Button("이 항목만 다시 분석", systemImage: "arrow.clockwise") {
                         Task { await model.reanalyze(entry) }
                     }
-                    .disabled(model.isReanalyzing || entry.bodyText.isEmpty)
+                    .disabled(model.isReanalyzing || entry.bodyText.isEmpty || isBriefingRunning)
                 } label: {
                     Label("분류 바꾸기", systemImage: "arrow.up.arrow.down")
                 }

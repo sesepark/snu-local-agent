@@ -80,15 +80,20 @@ struct RecordingLabelStore: Sendable {
     }
 
     func load() -> [String: RecordingLabels] {
-        guard let data = try? Data(contentsOf: url),
-              let value = try? JSONDecoder().decode([String: RecordingLabels].self, from: data) else { return [:] }
-        return value
+        loadResult.value(or: [:])
+    }
+
+    var loadResult: LocalFileStorage.LoadResult<[String: RecordingLabels]> {
+        LocalFileStorage.loadJSON([String: RecordingLabels].self, from: url)
     }
 
     func save(_ labels: [String: RecordingLabels]) throws {
+        // A file that exists but no longer reads is kept, not replaced by whatever
+        // is in memory — after a bad read that was an empty table.
+        try LocalFileStorage.validateExisting([String: RecordingLabels].self, at: url)
         // A recording whose name and tags were both cleared is not worth a line
         // in the file.
-        try LocalFileStorage.write(try JSONEncoder().encode(labels.filter { !$0.value.isBlank }), to: url)
+        try LocalFileStorage.writeJSON(labels.filter { !$0.value.isBlank }, to: url)
     }
 }
 
@@ -105,10 +110,17 @@ final class RecordingOrganizer: ObservableObject {
     @Published var error: String?
 
     private let store: RecordingLabelStore
+    /// IDs that were renamed away or deleted in this session. The name field of the
+    /// panel commits when it disappears, which happens just after a rename or a
+    /// delete — without this, that late commit re-created labels under the old ID.
+    private var retiredIDs: Set<String> = []
 
     init(store: RecordingLabelStore = RecordingLabelStore()) {
         self.store = store
-        labels = store.load()
+        let result = store.loadResult
+        labels = result.value(or: [:])
+        // Said on screen now, not first discovered when a rename refuses to save.
+        error = result.issue
     }
 
     // MARK: - 읽기
@@ -255,7 +267,31 @@ final class RecordingOrganizer: ObservableObject {
         persist()
     }
 
+    /// The file was renamed, so its ID changed: the name and tags go with it.
+    /// They used to stay behind under the old ID, and the renamed take came back
+    /// untagged and under its file name.
+    func move(from oldID: String, to newID: String) {
+        guard oldID != newID else { return }
+        retiredIDs.insert(oldID)
+        retiredIDs.remove(newID)
+        guard let moved = labels[oldID] else { return }
+        objectWillChange.send()
+        labels[oldID] = nil
+        labels[newID] = moved
+        persist()
+    }
+
+    /// The take went to the Trash; its labels go with it.
+    func forget(_ id: String) {
+        retiredIDs.insert(id)
+        guard labels[id] != nil else { return }
+        objectWillChange.send()
+        labels[id] = nil
+        persist()
+    }
+
     private func mutate(_ id: String, _ change: (inout RecordingLabels) -> Void) {
+        guard !retiredIDs.contains(id) else { return }
         objectWillChange.send()
         var value = labels[id] ?? RecordingLabels()
         change(&value)

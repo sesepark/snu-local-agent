@@ -3,6 +3,47 @@ import AVFoundation
 import CoreGraphics
 import PDFKit
 
+// MARK: - PDF 쪽 그리기
+
+/// Draws a PDF page the way a viewer shows it.
+///
+/// `PDFPage.draw(with:to:)` applies the page's own `/Rotate` and moves the
+/// box's origin to (0, 0) by itself. A bitmap sized from the raw box therefore
+/// clipped a 90° page — a scan, very often — to an almost blank image, and
+/// translating by the box origin pushed a page whose box does not start at
+/// zero off the canvas entirely.
+enum PDFPageRenderer {
+    /// The box as displayed: width and height swap for 90° and 270°.
+    static func displayedSize(of page: PDFPage, box: PDFDisplayBox = .mediaBox) -> CGSize {
+        let bounds = page.bounds(for: box)
+        let quarterTurns = ((page.rotation % 360) + 360) % 360 / 90
+        return quarterTurns % 2 == 0 ? bounds.size : CGSize(width: bounds.height, height: bounds.width)
+    }
+
+    /// - Parameter maxPixels: Refuses pages that would need a bigger bitmap.
+    static func render(
+        _ page: PDFPage, scale: CGFloat, box: PDFDisplayBox = .mediaBox,
+        grayscale: Bool = false, maxPixels: Int? = nil
+    ) -> CGImage? {
+        let shown = displayedSize(of: page, box: box)
+        let width = max(1, Int((shown.width * scale).rounded(.down)))
+        let height = max(1, Int((shown.height * scale).rounded(.down)))
+        guard shown.width > 0, shown.height > 0 else { return nil }
+        if let maxPixels, width * height >= maxPixels { return nil }
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: grayscale ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: grayscale ? CGImageAlphaInfo.none.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        // PDF pages assume paper: anything not drawn reads as white.
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.scaleBy(x: scale, y: scale)
+        page.draw(with: box, to: context)
+        return context.makeImage()
+    }
+}
+
 // MARK: - 파일 종류
 
 /// What a dropped file is, and therefore which compressor handles it. A single
@@ -425,25 +466,7 @@ enum CompressionWorkspace {
     /// Walks a dropped folder for anything this tab can handle. Bounded on both
     /// depth and count so dropping a home folder by accident cannot hang the app.
     static func expand(_ urls: [URL], maxDepth: Int = 3, limit: Int = 500) -> (files: [URL], truncated: Bool) {
-        var files: [URL] = []
-        var truncated = false
-        var queue: [(URL, Int)] = urls.map { ($0, 0) }
-        while !queue.isEmpty {
-            let (url, depth) = queue.removeFirst()
-            if files.count >= limit { truncated = true; break }
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
-            if isDirectory.boolValue {
-                guard depth < maxDepth else { continue }
-                let children = (try? FileManager.default.contentsOfDirectory(
-                    at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
-                )) ?? []
-                queue.append(contentsOf: children.sorted { $0.lastPathComponent < $1.lastPathComponent }.map { ($0, depth + 1) })
-            } else if CompressionKind.of(url) != nil {
-                if !files.contains(where: { $0.resolvingSymlinksInPath() == url.resolvingSymlinksInPath() }) { files.append(url) }
-            }
-        }
-        return (files, truncated)
+        ToolWorkspace.expand(urls, accepting: CompressionKind.allExtensions, maxDepth: maxDepth, limit: limit)
     }
 }
 
@@ -470,21 +493,10 @@ enum CompressionThumbnail {
 
     static func pdfFirstPage(_ url: URL, maxPixel: Int) -> CGImage? {
         guard let document = PDFDocument(url: url), let page = document.page(at: 0) else { return nil }
-        let bounds = page.bounds(for: .mediaBox)
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
-        let scale = min(1, Double(maxPixel) / Double(max(bounds.width, bounds.height)))
-        let width = max(1, Int(bounds.width * scale))
-        let height = max(1, Int(bounds.height * scale))
-        guard let context = CGContext(
-            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-        ) else { return nil }
-        context.setFillColor(CGColor(gray: 1, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        context.scaleBy(x: scale, y: scale)
-        context.translateBy(x: -bounds.minX, y: -bounds.minY)
-        page.draw(with: .mediaBox, to: context)
-        return context.makeImage()
+        let shown = PDFPageRenderer.displayedSize(of: page)
+        guard shown.width > 0, shown.height > 0 else { return nil }
+        let scale = min(1, Double(maxPixel) / Double(max(shown.width, shown.height)))
+        return PDFPageRenderer.render(page, scale: scale)
     }
 
     static func videoFrame(_ url: URL, maxPixel: Int) async -> CGImage? {

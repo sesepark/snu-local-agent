@@ -99,6 +99,13 @@ struct UpscaleRequest: Sendable {
 
 // MARK: - 작업자
 
+/// One Core Image context for the batch tools. Creating one costs real time
+/// and GPU resources, and 화질 올리기 and 스캔 보정 each made a fresh one per
+/// file, three files at a time. `CIContext` is safe to share between threads.
+enum SharedCIContext {
+    static let gpu = CIContext(options: [.useSoftwareRenderer: false])
+}
+
 struct UpscaleWorker: BatchToolWorker {
     let request: UpscaleRequest
     var historySettings: String { "\(request.model.title) · \(request.format.title)" }
@@ -202,8 +209,7 @@ struct UpscaleWorker: BatchToolWorker {
             sharpen.setValue(0.5, forKey: kCIInputIntensityKey)
             if let sharpened = sharpen.outputImage { output = sharpened }
         }
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        guard let cgImage = context.createCGImage(output, from: output.extent) else {
+        guard let cgImage = SharedCIContext.gpu.createCGImage(output, from: output.extent) else {
             throw AgentError.processFailed("확대한 사진을 만들지 못했습니다.")
         }
         try write(cgImage, to: destination, format: format)

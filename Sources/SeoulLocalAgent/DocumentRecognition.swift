@@ -7,12 +7,44 @@ import CoreGraphics
 /// On-device text recognition for slides, scanned handouts, and screen captures.
 /// It uses Apple's Vision framework, which ships with macOS: nothing is
 /// downloaded and no image ever leaves the machine.
+final class RecognitionCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var request: VNRecognizeTextRequest?
+    private var cancelled = false
+    func register(_ request: VNRecognizeTextRequest?) throws {
+        lock.lock(); defer { lock.unlock() }
+        if cancelled { throw CancellationError() }
+        self.request = request
+    }
+    func cancel() {
+        lock.lock(); cancelled = true; let active = request; lock.unlock()
+        active?.cancel()
+    }
+}
+
 struct DocumentRecognizer {
+    var cancellation: RecognitionCancellation? = nil
+    var pageNumbers: Set<Int>? = nil
+
+    static func run(fileURL: URL, pageNumbers: Set<Int>? = nil, progress: @escaping @Sendable (String) async -> Void) async throws -> Result {
+        let cancellation = RecognitionCancellation()
+        let work = Task.detached(priority: .userInitiated) {
+            try await DocumentRecognizer(cancellation: cancellation, pageNumbers: pageNumbers).recognize(fileURL: fileURL, progress: progress)
+        }
+        return try await withTaskCancellationHandler {
+            let result = try await work.value
+            try Task.checkCancellation()
+            return result
+        } onCancel: { cancellation.cancel(); work.cancel() }
+    }
+
     struct Result {
         let text: String
         let pageCount: Int
         /// True when at least one page had no embedded text and had to be scanned.
         let usedOpticalRecognition: Bool
+        var unreadPages: [Int] = []
+        var pageTexts: [Int: String] = [:]
     }
 
     static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "tiff", "tif", "heic", "heif", "bmp", "gif", "webp"]
@@ -38,7 +70,7 @@ struct DocumentRecognizer {
         guard let image = NSImage(contentsOf: fileURL), let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             throw AgentError.processFailed("이미지를 읽지 못했습니다.")
         }
-        let text = try Self.recognizeText(in: cgImage)
+        let text = try Self.recognizeText(in: cgImage, cancellation: cancellation)
         guard !text.isEmpty else { throw AgentError.processFailed("이미지에서 글자를 찾지 못했습니다.") }
         return Result(text: text, pageCount: 1, usedOpticalRecognition: true)
     }
@@ -47,55 +79,62 @@ struct DocumentRecognizer {
         guard let document = PDFDocument(url: fileURL), document.pageCount > 0 else {
             throw AgentError.processFailed("PDF를 열지 못했습니다.")
         }
-        var pages: [String] = []
+        var pages: [(number: Int, text: String)] = []
+        var unread: [Int] = []
         var usedOCR = false
         for index in 0 ..< document.pageCount {
             try Task.checkCancellation()
-            guard let page = document.page(at: index) else { continue }
+            let number = index + 1
+            if let pageNumbers, !pageNumbers.contains(number) { continue }
+            guard let page = document.page(at: index) else {
+                pages.append((number, "[쪽을 읽지 못했습니다]")); unread.append(number); continue
+            }
             let embedded = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if embedded.count >= Self.embeddedTextThreshold {
-                await progress("\(index + 1)/\(document.pageCount)쪽 · 내장 텍스트 사용")
-                pages.append(embedded)
+                await progress("\(number)/\(document.pageCount)쪽 · 내장 텍스트 사용")
+                pages.append((number, embedded))
                 continue
             }
-            await progress("\(index + 1)/\(document.pageCount)쪽 · 스캔 페이지 글자 인식 중")
+            await progress("\(number)/\(document.pageCount)쪽 · 스캔 페이지 글자 인식 중")
             usedOCR = true
-            guard let cgImage = Self.render(page) else { continue }
-            let recognized = try Self.recognizeText(in: cgImage)
-            if !recognized.isEmpty { pages.append(recognized) }
+            do {
+                guard let image = Self.render(page) else { throw AgentError.processFailed("쪽 렌더링 실패") }
+                let recognized = try Self.recognizeText(in: image, cancellation: cancellation)
+                pages.append((number, recognized.isEmpty ? "[인식된 글자 없음 · 빈 쪽이거나 글자를 읽지 못했습니다]" : recognized))
+                if recognized.isEmpty { unread.append(number) }
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                try Task.checkCancellation()
+                unread.append(number)
+                pages.append((number, "[글자 인식 실패: \(error.localizedDescription)]"))
+            }
         }
-        let text = pages.enumerated()
-            .map { "## \($0.offset + 1)쪽\n\($0.element)" }
-            .joined(separator: "\n\n")
-        guard !text.isEmpty else { throw AgentError.processFailed("PDF에서 글자를 찾지 못했습니다.") }
-        return Result(text: text, pageCount: document.pageCount, usedOpticalRecognition: usedOCR)
+        try Task.checkCancellation()
+        guard unread.count < pages.count else { throw AgentError.processFailed("PDF에서 글자를 찾지 못했습니다. 빈 쪽이거나 인식할 수 없는 문서입니다.") }
+        return Result(text: pages.map { "## \($0.number)쪽\n\($0.text)" }.joined(separator: "\n\n"),
+                      pageCount: document.pageCount, usedOpticalRecognition: usedOCR, unreadPages: unread,
+                      pageTexts: Dictionary(uniqueKeysWithValues: pages.map { ($0.number, $0.text) }))
     }
 
     /// Recognition accuracy depends on resolution, so a page is rasterised at 2x
     /// into a grayscale buffer, which is a quarter of the memory of RGBA.
-    private static func render(_ page: PDFPage, scale: CGFloat = 2) -> CGImage? {
-        let bounds = page.bounds(for: .mediaBox)
-        let width = Int(bounds.width * scale)
-        let height = Int(bounds.height * scale)
-        guard width > 0, height > 0, width * height < 80_000_000 else { return nil }
-        guard let context = CGContext(
-            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else { return nil }
-        context.setFillColor(gray: 1, alpha: 1)
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        context.scaleBy(x: scale, y: scale)
-        context.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
-        page.draw(with: .mediaBox, to: context)
-        return context.makeImage()
+    ///
+    /// Sized from the page as displayed: a scan stored sideways with `/Rotate`
+    /// used to come out nearly blank and read as "인식된 글자 없음".
+    static func render(_ page: PDFPage, scale: CGFloat = 2) -> CGImage? {
+        PDFPageRenderer.render(page, scale: scale, grayscale: true, maxPixels: 80_000_000)
     }
 
-    static func recognizeText(in image: CGImage) throws -> String {
+    static func recognizeText(in image: CGImage, cancellation: RecognitionCancellation? = nil) throws -> String {
+        try Task.checkCancellation()
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
         request.recognitionLanguages = ["ko-KR", "en-US"]
+        try cancellation?.register(request)
+        defer { try? cancellation?.register(nil) }
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        try Task.checkCancellation()
         let observations = request.results ?? []
         return assembleLines(from: observations)
     }

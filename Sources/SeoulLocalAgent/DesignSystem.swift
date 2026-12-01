@@ -2,6 +2,25 @@ import SwiftUI
 import AppKit
 import CoreImage
 
+/// Keep the toolbar's footprint stable while a remote read is in flight.
+struct RefreshToolbarButton: View {
+    var isLoading: Bool
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Image(systemName: "arrow.clockwise").opacity(isLoading ? 0 : 1)
+                if isLoading { ProgressView().controlSize(.small) }
+            }
+            .frame(width: 20, height: 20)
+        }
+        .disabled(isLoading)
+        .accessibilityLabel(isLoading ? "새로고침 중" : "새로고침")
+        .help(isLoading ? "새로고침 중" : "새로고침")
+    }
+}
+
 // MARK: - 색
 
 /// The brand blue, split into the two jobs it was previously doing at once.
@@ -91,7 +110,7 @@ extension View {
     /// what Liquid Glass is for — a surface that sits *above* the content and
     /// borrows what is behind it.
     func glassPanel(_ radius: CGFloat = Radius.panel) -> some View {
-        glassEffect(.regular, in: .rect(cornerRadius: radius))
+        modifier(AppGlassPanel(radius: radius))
     }
 
     /// The content layer: result cards holding a photo or a video frame. These
@@ -99,7 +118,7 @@ extension View {
     /// harder to judge, which is the one thing these cards exist for.
     func contentCard(_ radius: CGFloat = Radius.card, selected: Bool = false) -> some View {
         background(
-            selected ? AnyShapeStyle(Color.snuBlue.opacity(0.16)) : AnyShapeStyle(.quaternary.opacity(0.5)),
+            selected ? AnyShapeStyle(Color.snuBlue.opacity(0.16)) : AnyShapeStyle(Color(nsColor: .textBackgroundColor).opacity(0.94)),
             in: RoundedRectangle(cornerRadius: radius, style: .continuous)
         )
         .overlay(
@@ -264,6 +283,9 @@ struct WorkspaceScreen<Content: View>: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let section = AppSection.allCases.first(where: { $0.title == title }) {
+                    ToolReadinessView(section: section)
+                }
                 content()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -296,5 +318,15 @@ struct EmptyResults: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 32)
+    }
+}
+
+private struct AppGlassPanel: ViewModifier {
+    let radius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reducesTransparency
+    func body(content: Content) -> some View {
+        if reducesTransparency {
+            content.background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: radius))
+        } else { content.glassEffect(.regular, in: .rect(cornerRadius: radius)) }
     }
 }

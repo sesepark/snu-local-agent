@@ -75,14 +75,18 @@ enum PrintPreparation {
     ///
     /// 사람이 파일을 드롭한 **뒤에** 처음 읽히므로 LaunchServices를 불러도 안전하다.
     /// 앱이 뜨는 경로에서는 절대 건드리지 않는다.
-    static var systemImageExtensions: Set<String> {
+    ///
+    /// `static let`은 처음 읽힐 때 한 번만 만들어진다 — 그 시점은 여전히 드롭 뒤다. 계산
+    /// 프로퍼티였을 때는 결과 카드가 다시 그려질 때마다(진행률이 오를 때마다) 시스템에 다시
+    /// 물었다.
+    static let systemImageExtensions: Set<String> = {
         var found = imageExtensions
         for identifier in (CGImageSourceCopyTypeIdentifiers() as? [String]) ?? [] {
             guard let type = UTType(identifier) else { continue }
             found.formUnion(type.tags[.filenameExtension]?.map { $0.lowercased() } ?? [])
         }
         return found
-    }
+    }()
 
     /// 글로 읽어 그대로 앉히는 것들. LibreOffice 없이 동작한다.
     static let textExtensions: Set<String> = [
@@ -94,9 +98,8 @@ enum PrintPreparation {
     /// LibreOffice가 열어야 하는 것들.
     static let officeExtensions: Set<String> = ["docx", "doc", "pptx", "ppt", "xlsx", "xls", "odt", "odp", "ods", "hwp", "hwpx"]
 
-    static var acceptedExtensions: Set<String> {
+    static let acceptedExtensions: Set<String> =
         systemImageExtensions.union(textExtensions).union(officeExtensions).union(["pdf"])
-    }
 
     static func accepts(_ url: URL) -> Bool {
         acceptedExtensions.contains(url.pathExtension.lowercased())
@@ -219,13 +222,17 @@ enum PrintPreparation {
         _ source: URL, paper: String, rotation: PrintOptions.Rotation
     ) throws -> PreparedPrintDocument {
         guard let imageSource = CGImageSourceCreateWithURL(source as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
+              let original = CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
         else { throw AgentError.processFailed("사진을 읽지 못했습니다: \(source.lastPathComponent)") }
 
         let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any]
         let orientation = (properties?[kCGImagePropertyOrientation] as? UInt32) ?? 1
 
         let page = pageSize(paper: paper, rotation: rotation)
+        // ImageIO hands HEIC back with an alpha channel even when the photo has
+        // none; the file's own flag says whether there is real transparency.
+        let transparent = (properties?[kCGImagePropertyHasAlpha] as? Bool) ?? ImageCompressor.hasAlpha(original)
+        let image = printResolution(original, from: imageSource, fitting: page, transparent: transparent)
         let destination = try output(for: source)
         var mediaBox = CGRect(origin: .zero, size: page)
         guard let context = CGContext(destination as CFURL, mediaBox: &mediaBox, nil) else {
@@ -262,8 +269,32 @@ enum PrintPreparation {
 
         return PreparedPrintDocument(
             source: source, pdf: destination, pageCount: 1, bytes: fileSize(destination),
-            note: "\(image.width)×\(image.height) → \(paper) 1쪽", isTemporary: true
+            note: "\(original.width)×\(original.height) → \(paper) 1쪽", isTemporary: true
         )
+    }
+
+    /// 종이에서 300dpi면 충분하다. 그 이상은 서버로 보내는 데이터만 늘린다.
+    ///
+    /// JPEG는 원본 압축 데이터가 PDF에 그대로 실리므로 손대지 않는다. HEIC·PNG 같은
+    /// 나머지는 풀린 픽셀이 그대로 들어가서, 아이폰 사진 한 장(2 MB)이 25 MB짜리 PDF가
+    /// 되어 집 밖에서는 모바일 데이터로 올라갔다. 그보다 큰 것만 300dpi로 줄이고, 투명한 곳이
+    /// 없으면 JPEG로 다시 담는다. 방향 태그는 그대로 두므로 위의 방향 처리는 바뀌지 않는다.
+    private static func printResolution(
+        _ image: CGImage, from source: CGImageSource, fitting page: CGSize, transparent: Bool
+    ) -> CGImage {
+        if let type = CGImageSourceGetType(source) as String?, UTType(type)?.conforms(to: .jpeg) == true { return image }
+        let longEdge = Int((max(page.width, page.height) * 300 / 72).rounded(.up))
+        // Already at or under print resolution: drawn exactly as before.
+        guard max(image.width, image.height) > longEdge,
+              let reduced = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceThumbnailMaxPixelSize: longEdge,
+                  // The orientation is applied while drawing, as before.
+                  kCGImageSourceCreateThumbnailWithTransform: false,
+              ] as CFDictionary)
+        else { return image }
+        guard !transparent else { return reduced }
+        return PDFCompressor.jpegRoundTrip(reduced, quality: 0.92) ?? reduced
     }
 
     /// EXIF 방향값을 그리기 좌표계로 옮긴다. 원점은 이미 그림 한가운데에 있다.
@@ -374,7 +405,8 @@ enum PrintPreparation {
     /// it only stands in the way of the formats that genuinely need it.
     private static func officeDocument(_ source: URL, paper: String) async throws -> PreparedPrintDocument {
         let hangul = HangulDocument.isHangul(source)
-        guard hangul || FileConverter.sofficePath != nil else {
+        let nativePresentation = source.pathExtension.lowercased() == "pptx" && PowerPointPDFExport.installed
+        guard hangul || nativePresentation || FileConverter.sofficePath != nil else {
             throw AgentError.processFailed("\(source.pathExtension.uppercased()) 문서를 보내려면 LibreOffice가 필요합니다. `brew install --cask libreoffice` 후 다시 시도해 주세요.")
         }
         let destination = try output(for: source)
@@ -385,7 +417,9 @@ enum PrintPreparation {
             let converted = try FileConverter.hangulToPDF(source, to: destination, paper: paper)
             note = "\(converted.detail) · 앱이 직접 읽어 다시 조판했습니다"
         } else {
-            _ = try await FileConverter.documentToPDF(source, to: destination, progress: { _ in })
+            let converted = try await FileConverter.documentToPDF(source, to: destination, progress: { _ in })
+            if nativePresentation { note += " · PowerPoint" }
+            if let warning = converted.note { note += " · \(warning)" }
         }
         guard let document = PDFDocument(url: destination), document.pageCount > 0 else {
             throw AgentError.processFailed("PDF로 바꾸지 못했습니다: \(source.lastPathComponent)")

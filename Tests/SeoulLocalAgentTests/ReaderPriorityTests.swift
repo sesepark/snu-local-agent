@@ -36,8 +36,16 @@ struct ReaderPriorityTests {
         return value
     }
 
+    /// 공개판의 기본 관심 분야는 비어 있다. 관심 분야 승격을 보는 시험은 독자가 직접 적어 둔
+    /// 분야 하나를 놓고 돈다.
+    private static let reader: BriefingPreferences = {
+        var preferences = BriefingPreferences.defaults
+        preferences.interestPatterns = ["피지컬 ai", "physical ai"]
+        return preferences
+    }()
+
     private func moved(_ item: ClassifiedItem) -> ClassifiedItem {
-        ReaderPriorityRules.applying(ReaderPriorityRules.adjustment(for: item), to: item)
+        ReaderPriorityRules.applying(ReaderPriorityRules.adjustment(for: item, preferences: Self.reader), to: item)
     }
 
     // MARK: - 격하
@@ -95,7 +103,7 @@ struct ReaderPriorityTests {
     func englishDeployFailureIsDemoted() {
         var source = item(
             category: .action,
-            subject: "[example/webapp] Run failed: Deploy production - main (0f73d60)",
+            subject: "[sesepark/cookierunhub] Run failed: Deploy production - main (0f73d60)",
             body: "Deploy production workflow run. Jobs: frontend-check failed, backend-test succeeded, deploy skipped."
         )
         source.displayTitle = "cookierunhub 배포 파이프라인 실패"

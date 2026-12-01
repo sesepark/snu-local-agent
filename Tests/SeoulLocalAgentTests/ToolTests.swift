@@ -514,6 +514,60 @@ struct ToolTests {
 
     // MARK: - 형식 변환
 
+    @Test("Optional local Office fixtures convert for visual inspection")
+    func officeVisualFixtures() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let inputs = environment["SEOUL_OFFICE_FIXTURES"],
+              let output = environment["SEOUL_OFFICE_OUTPUT"] else { return }
+        let directory = URL(fileURLWithPath: output, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for path in inputs.split(separator: "\n") {
+            let source = URL(fileURLWithPath: String(path))
+            let destination = directory.appending(path: source.deletingPathExtension().lastPathComponent + ".pdf")
+            _ = try await FileConverter.officeToPDF(source, to: destination) { _ in }
+            #expect(try #require(PDFDocument(url: destination)).pageCount > 0)
+        }
+    }
+
+    @Test("LibreOffice profile URLs escape spaces, Korean, and URL delimiters")
+    func officeProfileURL() throws {
+        let profile = URL(fileURLWithPath: "/tmp/Application Support/한글 #100%/profile")
+        let argument = FileConverter.officeProfileArgument(profile)
+        let encoded = String(argument.dropFirst("-env:UserInstallation=".count))
+        #expect(!encoded.contains(" "))
+        #expect(encoded.contains("%20"))
+        #expect(encoded.contains("%23"))
+        #expect(encoded.contains("%25"))
+        #expect(try #require(URL(string: encoded)).path == profile.path)
+    }
+
+    @Test("Office conversion works through Application Support with Korean filenames")
+    func officeConversionWithSpaces() async throws {
+        guard FileConverter.sofficePath != nil else { return }
+        let directory = try Self.scratch("office conversion")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "한글 발표 #100%.rtf")
+        let korean = "한글 문서 변환 확인".utf16.map { "\\u\(Int16(bitPattern: $0))?" }.joined()
+        try "{\\rtf1\\ansi\\uc1\\fs48 \(korean)}".write(to: source, atomically: true, encoding: .utf8)
+        let destination = directory.appending(path: "결과.pdf")
+        let detail = try await FileConverter.officeToPDF(source, to: destination) { _ in }
+        #expect(PDFDocument(url: destination)?.pageCount == 1)
+        #expect(detail == "1쪽")
+        // Extraction alone passes even when LibreOffice embeds blank Korean
+        // glyphs. Render the Korean-only page and require visible dark ink.
+        let document = try #require(PDFDocument(url: destination))
+        let page = try #require(document.page(at: 0))
+        let context = try #require(CGContext(data: nil, width: 600, height: 850,
+            bitsPerComponent: 8, bytesPerRow: 600, space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 600, height: 850))
+        withExtendedLifetime(document) { page.draw(with: .mediaBox, to: context) }
+        let pixels = try #require(context.data).assumingMemoryBound(to: UInt8.self)
+        let ink = (0 ..< 600 * 850).reduce(0) { $0 + (pixels[$1] < 128 ? 1 : 0) }
+        #expect(ink > 100, "Korean text must be visibly rendered, not just extractable")
+    }
+
     @Test("Each target accepts only what it can actually handle")
     func conversionAccepts() {
         #expect(ConversionTarget.jpeg.accepts.contains("png"))
@@ -681,7 +735,10 @@ struct ToolTests {
         // Sidebar order is declaration order, and every case belongs to exactly
         // one group.
         let grouped = AppSection.Group.allCases.flatMap(\.members)
-        #expect(grouped == all)
+        // Settings is pinned to the sidebar footer, independent of the scrolling tools.
+        #expect(Set(grouped) == Set(all))
+        #expect(grouped.count == all.count)
+        #expect(grouped.last == .settings)
         #expect(all.allSatisfy { !$0.subtitle.isEmpty })
     }
 }

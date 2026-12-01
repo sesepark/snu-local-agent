@@ -17,9 +17,10 @@ enum ETLConfiguration {
 
     /// 토큰은 계정 전체 권한을 가진 자격증명이라 저장소에도 `state.json`에도 두지 않고
     /// Keychain에만 있다. 이 파일의 어떤 호출도 GET이 아니다.
+    static let missingTokenMessage = "Keychain에 eTL 액세스 토큰이 없습니다."
+
     static func token() throws -> String {
-        try Keychain.string(service: tokenService, account: tokenAccount,
-                            missing: "Keychain에 eTL 액세스 토큰이 없습니다.")
+        try Keychain.string(service: tokenService, account: tokenAccount, missing: missingTokenMessage)
     }
 
     /// 토큰이 없거나 거부됐을 때 연결 상태가 그대로 복사해 주는 한 줄. 값을 인자로 받지 않아야
@@ -618,14 +619,20 @@ struct ETLSource {
 
     /// `persists`는 게시판과 같은 뜻이다. 모의 실행이 기준선을 써 버리면 다음 진짜 실행이 "전부
     /// 이미 봤다"고 믿고 아무것도 보고하지 않는다.
-    func collect(persists: Bool = true) async -> SourceHarvest {
+    func collect(persists: Bool = true, stagesWrites: Bool = false) async -> SourceHarvest {
         let token: String
         do {
             token = try ETLConfiguration.token()
         } catch {
-            return SourceHarvest(items: [], warnings: [
-                "eTL: Keychain에 토큰이 없어 과목을 전혀 읽지 않았습니다. 설정 › 연결 상태에서 확인해 주세요.",
-            ])
+            // Only a missing token is "토큰이 없어". A token that is there but now needs
+            // approval — every rebuild of the ad-hoc signed app asks again — sent the
+            // reader off to add a token that already existed.
+            if case AgentError.missingCredential(let message) = error, message == ETLConfiguration.missingTokenMessage {
+                return SourceHarvest(items: [], warnings: [
+                    "eTL: Keychain에 토큰이 없어 과목을 전혀 읽지 않았습니다. 설정 › 연결 상태에서 확인해 주세요.",
+                ])
+            }
+            return SourceHarvest(items: [], warnings: ["eTL: Keychain의 토큰을 읽지 못했습니다 — " + error.localizedDescription])
         }
         do {
             let courses = try await Self.courses(token: token)
@@ -740,8 +747,10 @@ struct ETLSource {
 
             store.hasBaseline = true
             store.hasConversationBaseline = true
-            if persists {
-                store.save(url: storeURL)
+            var writes: [HarvestWrite] = []
+            if persists || stagesWrites {
+                try LocalFileStorage.validateExisting(ETLDigestStore.self, at: storeURL)
+                try LocalFileStorage.validateExisting(ETLDeadlineSnapshot.self, at: snapshotURL, decoder: ETLDeadlineSnapshot.decoder)
                 // 달력이 읽는 자리. 덧붙이지 않고 통째로 갈아 끼워야 eTL에서 없어진 과제가
                 // 달력에 남지 않는다. 다만 **이번에 읽지 못한 것까지 지워서는 안 된다** —
                 // 한 과목이 500으로 답한 날 그 과목의 마감이 달력에서 통째로 사라지고, 사람은
@@ -751,14 +760,18 @@ struct ETLSource {
                     unreadCourseIDs: unreadCourseIDs, eventsFailed: eventsFailed,
                     alreadyHave: Set(snapshot.entries.map(\.id)))
                 snapshot.entries = Self.withinCalendarWindow(snapshot.entries, now: now)
-                snapshot.save(url: snapshotURL)
+                writes = [
+                    HarvestWrite(destination: storeURL, data: try JSONEncoder().encode(store)),
+                    HarvestWrite(destination: snapshotURL, data: try ETLDeadlineSnapshot.encoder.encode(snapshot))
+                ]
+                if !stagesWrites { for write in writes { try write.commit() }; writes = [] }
             }
             if baseline {
                 warnings.append("eTL: 지금 올라와 있는 공지를 기준선으로 저장했습니다(첫 수집). 다음 실행부터 새 공지만 보고합니다. 마감이 남은 과제는 이번 실행부터 그대로 올라갑니다.")
             } else if conversationBaseline {
                 warnings.append("eTL: 쪽지함을 처음 읽어 지금 있는 쪽지를 기준선으로 저장했습니다. 다음 실행부터 새 쪽지만 보고합니다.")
             }
-            return SourceHarvest(items: items, warnings: warnings)
+            return SourceHarvest(items: items, warnings: warnings, writes: writes)
         } catch {
             return SourceHarvest(items: [], warnings: ["eTL: \(error.localizedDescription)"])
         }

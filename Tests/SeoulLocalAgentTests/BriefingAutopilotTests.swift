@@ -12,7 +12,7 @@ struct BriefingAutopilotTests {
 
     private func conditions(
         enabled: Bool = true, hour: Int = 2, onPower: Bool = true, lidClosed: Bool = false,
-        idle: TimeInterval = 30 * 60, busy: String? = nil, hot: Bool = false,
+        idle: TimeInterval = 30 * 60, busy: String? = nil,
         lastAttempt: Date? = nil, failures: Int = 0
     ) -> BriefingAutopilot.Conditions {
         var calendar = Calendar(identifier: .gregorian)
@@ -21,7 +21,7 @@ struct BriefingAutopilotTests {
         return BriefingAutopilot.Conditions(
             isEnabled: enabled, now: now, startHour: 1, windowHours: 5,
             isOnPower: onPower, isLidClosed: lidClosed, idleSeconds: idle,
-            busyWith: busy, isHot: hot, lastAttemptAt: lastAttempt, consecutiveFailures: failures
+            busyWith: busy, lastAttemptAt: lastAttempt, consecutiveFailures: failures
         )
     }
 
@@ -36,14 +36,13 @@ struct BriefingAutopilotTests {
         #expect(BriefingAutopilot.blocker(conditions(enabled: false)) == .disabled)
     }
 
-    @Test("전원·뚜껑·사용 중·다른 작업·열은 각각 막는다")
+    @Test("전원·뚜껑·사용 중·다른 작업은 각각 막는다")
     func everyGuardBlocks() {
         #expect(BriefingAutopilot.blocker(conditions(onPower: false)) == .onBattery)
         // 닫히면 이 Mac은 잠든다. 시작해 봐야 곧바로 끊긴다.
         #expect(BriefingAutopilot.blocker(conditions(lidClosed: true)) == .lidClosed)
         #expect(BriefingAutopilot.blocker(conditions(idle: 60)) == .inUse(idleSeconds: 60))
         #expect(BriefingAutopilot.blocker(conditions(busy: "전사")) == .busy("전사"))
-        #expect(BriefingAutopilot.blocker(conditions(hot: true)) == .hot)
     }
 
     @Test("시간대 밖에서는 돌지 않는다")
@@ -91,7 +90,7 @@ struct BriefingAutopilotTests {
     func everyBlockerExplainsItself() {
         let blockers: [BriefingAutopilot.Blocker] = [
             .disabled, .outsideWindow(start: 1, end: 6), .onBattery, .lidClosed,
-            .inUse(idleSeconds: 120), .busy("전사"), .hot,
+            .inUse(idleSeconds: 120), .busy("전사"),
             .tooSoon(nextAt: Date(timeIntervalSince1970: 1_800_000_000)), .failedTooOften,
         ]
         for blocker in blockers {

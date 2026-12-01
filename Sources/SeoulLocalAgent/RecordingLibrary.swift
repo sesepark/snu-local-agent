@@ -110,6 +110,10 @@ struct TranscriptArchive: Codable {
     var externalRecordings: [String: ArchivedRecordingMetadata] = [:]
     /// Not persisted; set only while decoding a pre-v2 archive.
     var didMigrateLegacyText = false
+    /// Not persisted. Set when `transcripts.json` exists but could not be read. The
+    /// archive is then empty in memory only, and every save refuses: two saves after
+    /// one bad read used to replace the file and its `.previous` copy with nothing.
+    var loadIssue: String?
 
     static let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appending(path: "SeoulLocalAgent/transcripts.json")
@@ -147,7 +151,15 @@ struct TranscriptArchive: Codable {
     }
 
     static func load(url: URL = Self.url) -> Self {
-        guard let data = try? Data(contentsOf: url), var archive = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        var archive: Self
+        switch LocalFileStorage.loadJSON(Self.self, from: url) {
+        case .loaded(let value): archive = value
+        case .missing: return Self()
+        case .damaged(let issue):
+            var unreadable = Self()
+            unreadable.loadIssue = issue
+            return unreadable
+        }
         // Rewrite on launch only when the legacy shape actually had to be migrated,
         // instead of rewriting the whole archive every single time the app starts.
         if archive.didMigrateLegacyText {
@@ -164,8 +176,12 @@ struct TranscriptArchive: Codable {
     /// Returns a message instead of swallowing the error: losing a transcript that
     /// took minutes of local inference must never be silent.
     func saveReportingFailure(url: URL = Self.url) -> String? {
+        if let loadIssue { return loadIssue }
         do {
-            try LocalFileStorage.write(try JSONEncoder().encode(self), to: url)
+            // Refuses a file that has stopped decoding since it was read; one this
+            // process read or wrote unchanged is not decoded again.
+            try LocalFileStorage.validateExisting(Self.self, at: url)
+            try LocalFileStorage.writeJSON(self, to: url)
             return nil
         } catch {
             return "전사 기록을 저장하지 못했습니다: \(error.localizedDescription)"

@@ -166,8 +166,7 @@ struct ScanCorrectionWorker: BatchToolWorker {
         image = Self.applyFinish(image, finish: request.finish)
         progress(0.75)
 
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        guard let page = context.createCGImage(image, from: image.extent) else {
+        guard let page = SharedCIContext.gpu.createCGImage(image, from: image.extent) else {
             throw AgentError.processFailed("보정한 결과를 만들지 못했습니다.")
         }
         try Self.write(page, to: destination, format: request.format)

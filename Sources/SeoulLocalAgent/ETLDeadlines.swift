@@ -76,14 +76,14 @@ struct ETLDeadlineSnapshot: Codable, Sendable {
 
     /// 사람이 열어 볼 수 있게 ISO-8601로 적는다. 이 파일은 사용자가 직접 지워 되돌릴 수 있는
     /// 자리이므로 읽히는 편이 낫다.
-    private static let encoder: JSONEncoder = {
+    static let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return encoder
     }()
 
-    private static let decoder: JSONDecoder = {
+    static let decoder: JSONDecoder = {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder

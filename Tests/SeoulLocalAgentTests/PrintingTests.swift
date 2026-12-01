@@ -7,6 +7,179 @@ import PDFKit
 @Suite("프린트")
 struct PrintingTests {
 
+    @Test("토너 경고와 서버 상태 메시지, 잔량 미제공을 구분한다")
+    func tonerStatusReporting() throws {
+        let facts = CUPSOutput.ippFacts("""
+            printer-state-reasons (keyword) = toner-empty-error,cover-open-warning
+            printer-state-message (textWithoutLanguage) = Replace toner cartridge
+            marker-names (nameWithoutLanguage) = Black,Cyan
+            marker-levels (integer) = 0,-1
+            """)
+        #expect(facts.stateMessage == "Replace toner cartridge")
+        #expect(facts.markerLevels == [0, -1])
+        var printer = RemotePrinter(name: "Samsung_C48x")
+        printer.reasons = facts.stateReasons
+        #expect(printer.isBlocked)
+        #expect(printer.troubles.contains { $0.text == "토너 교체가 필요합니다" && $0.severity == .error })
+        let unavailable = CUPSOutput.ippFacts("printer-state-reasons (keyword) = none")
+        #expect(unavailable.markerLevels.isEmpty)
+        #expect(unavailable.stateReasons.isEmpty)
+    }
+
+    @Test("수동 양면을 선택하면 인쇄 전에 안내가 열리고 닫은 안내를 다시 열 수 있다")
+    @MainActor func manualGuidePresentation() throws {
+        let source = try Self.makePDF(pages: 4)
+        defer { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
+        let name = "print-guide-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let model = PrintModel(defaults: defaults)
+        defer { model.clear() }
+        model.add([source])
+        let id = try #require(model.documents.first?.id)
+        var options = model.options(for: model.documents[0])
+        options.sides = .manualDuplex
+        model.setOptions(options, for: id)
+        #expect(model.manualGuidance?.documentID == id)
+        #expect(model.documents[0].manualFrontJob == nil)
+        model.manualGuidance = nil
+        options.copies = 2
+        model.setOptions(options, for: id)
+        #expect(model.manualGuidance == nil)
+        model.showManualGuide(for: id)
+        #expect(model.manualGuidance?.documentID == id)
+        options.sides = .oneSided
+        model.setOptions(options, for: id)
+        #expect(model.manualGuidance == nil)
+        model.options.sides = .manualDuplex
+        #expect(model.manualGuidance != nil)
+        #expect(model.manualGuidance?.documentID == nil)
+    }
+
+    @Test("파일별 설정과 합계는 독립적이며 기본값 변경이 기존 항목을 덮지 않는다")
+    @MainActor func independentDocumentOptions() async throws {
+        let source = try Self.makePDF(pages: 9)
+        defer { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
+        let name = "print-options-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let model = PrintModel(defaults: defaults)
+        defer { model.clear() }
+        model.add([source])
+        model.add([source])
+        let first = model.documents[0].id
+        let second = model.documents[1].id
+        var options = model.options(for: model.documents[0])
+        options.numberUp = 2
+        options.grayscale = true
+        options.copies = 3
+        options.sides = .manualDuplex
+        model.setOptions(options, for: first)
+        for _ in 0..<300 {
+            if model.documents.allSatisfy({ $0.composed != nil }) && !model.isPreparingPreviews { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.documents[0].composed?.sheets == 5)
+        #expect(model.sheetCount(of: model.documents[0]) == 9)
+        #expect(model.sheetCount(of: model.documents[1]) == 9)
+        #expect(model.totalSheets == 18)
+        #expect(model.options(for: model.documents[1]) == PrintOptions())
+        model.options.numberUp = 4
+        #expect(model.options(for: model.documents[0]).numberUp == 2)
+        #expect(model.options(for: model.documents[1]).numberUp == 1)
+        model.setPageRange("3-5", for: second)
+        model.applyDefaultsToAll()
+        #expect(model.options(for: model.documents[0]).numberUp == 4)
+        #expect(model.options(for: model.documents[1]).pageRange == "3-5")
+        model.setPageRange("bad", for: first)
+        for _ in 0..<300 {
+            if case .failed = model.documents[0].state { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.documents[0].composed == nil)
+        model.setPageRange("2", for: first)
+        for _ in 0..<300 {
+            if model.documents[0].isReady && model.documents[0].composed != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.documents[0].isReady)
+        #expect(model.documents[0].composed?.sheets == 1)
+    }
+
+    @Test("수동 양면은 홀수 면을 부수마다 빈 뒷면으로 채우고 전체 스택의 순서를 뒤집는다")
+    func manualDuplexOrdering() throws {
+        #expect(ManualDuplex.pages(count: 5, copies: 2, backs: false, reverse: false) == [0, 2, 4, 0, 2, 4])
+        #expect(ManualDuplex.pages(count: 5, copies: 2, backs: true, reverse: true) == [nil, 3, 1, nil, 3, 1])
+        #expect(ManualDuplex.pages(count: 4, copies: 1, backs: true, reverse: false) == [1, 3])
+        #expect(ManualDuplex.pages(count: 1, copies: 1, backs: true, reverse: false) == [nil])
+        #expect(ManualDuplex.pages(count: 0, copies: 1, backs: true, reverse: true).isEmpty)
+        var options = PrintOptions()
+        options.sides = .manualDuplex
+        #expect(options.lpArguments(printer: "test", title: "test", monochrome: false, composedLocally: true).contains("sides=one-sided"))
+        let source = try Self.makePDF(pages: 5)
+        defer { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
+        let backs = try ManualDuplex.compose(source, copies: 2, backs: true, reverse: true, rotate: true)
+        defer { try? FileManager.default.removeItem(at: backs) }
+        let pdf = try #require(PDFDocument(url: backs))
+        #expect(pdf.pageCount == 6)
+        #expect(pdf.page(at: 0)?.bounds(for: .mediaBox).width == 595)
+        let calibration = try ManualDuplex.calibration()
+        defer { try? FileManager.default.removeItem(at: calibration) }
+        let testPDF = try #require(PDFDocument(url: calibration))
+        #expect(testPDF.pageCount == 4)
+        #expect(testPDF.page(at: 0)?.string?.contains("FRONT") == true)
+        #expect(testPDF.page(at: 1)?.string?.contains("BACK") == true)
+        let orderedBacks = try ManualDuplex.compose(calibration, copies: 1, backs: true, reverse: true, rotate: false)
+        defer { try? FileManager.default.removeItem(at: orderedBacks) }
+        let orderedPDF = try #require(PDFDocument(url: orderedBacks))
+        #expect(orderedPDF.page(at: 0)?.string?.contains("PAGE 4") == true)
+        #expect(orderedPDF.page(at: 1)?.string?.contains("PAGE 2") == true)
+        var reordered = PrintOptions()
+        reordered.pageRange = "4,3,2,1"
+        let result = try PrintComposition.compose(calibration, options: reordered)
+        defer { if result.isTemporary { try? FileManager.default.removeItem(at: result.url) } }
+        #expect(result.appliedLocally)
+        #expect(PDFDocument(url: result.url)?.page(at: 0)?.string?.contains("PAGE 4") == true)
+    }
+
+    @Test("쪽 범위는 문서마다 독립적이며 새 문서는 전체로 시작한다")
+    @MainActor
+    func documentRanges() async throws {
+        let source = try Self.makePDF(pages: 9)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let suite = "print-range-test-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var legacy = PrintOptions()
+        legacy.pageRange = "1-9"
+        defaults.set(try JSONEncoder().encode(legacy), forKey: "printOptions")
+        let model = PrintModel(defaults: defaults)
+        #expect(model.options.pageRange.isEmpty)
+        defer { model.clear() }
+        model.add([source, source.appendingPathExtension("missing")])
+        let first = try #require(model.documents.first)
+        model.setPageRange("2-3", for: first.id)
+        model.add([source])
+        #expect(model.documents.count == 2)
+        #expect(model.documents[0].pageRange == "2-3")
+        #expect(model.documents[1].pageRange.isEmpty)
+        for _ in 0..<200 {
+            if model.documents.allSatisfy({ $0.composed != nil }) && !model.isPreparingPreviews { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(model.documents[0].composed?.sheets == 2)
+        #expect(model.documents[1].composed?.sheets == 9)
+        model.setPageRange("5", for: model.documents[1].id)
+        for _ in 0..<200 {
+            if !model.isPreparingPreviews { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(model.documents[0].composed?.sheets == 2)
+        #expect(model.documents[1].composed?.sheets == 1)
+        #expect(model.options(for: model.documents[0]).pageRange == "2-3")
+        #expect(model.options(for: model.documents[1]).pageRange == "5")
+    }
+
     // MARK: 서버가 하는 말 읽기
 
     /// 집 서버가 실제로 내놓은 출력. 손으로 다듬지 않고 그대로 둔다 — 이 시험이 지켜야 하는
@@ -607,23 +780,23 @@ struct PrintingTests {
     func triesBothAddresses() {
         // 이 맥은 집에도 있고 밖에도 있다. 주소가 하나뿐이면 나머지 한쪽에서는 아무것도
         // 되지 않고, 그것은 절반만 만든 기능이다.
-        let server = HomeServer(host: "192.168.1.50", alternateHost: "100.64.0.9", user: "deploy")
-        #expect(server.candidateHosts == ["192.168.1.50", "100.64.0.9"])
+        let server = HomeServer(host: "192.168.0.20", alternateHost: "100.64.0.20", user: "deploy")
+        #expect(server.candidateHosts == ["192.168.0.20", "100.64.0.20"])
 
         let arguments = PrinterLink.arguments(
-            server: server, host: "100.64.0.9", key: HomeServerKey(), command: "lpstat -p"
+            server: server, host: "100.64.0.20", key: HomeServerKey(), command: "lpstat -p"
         )
         // 주소가 둘이면 닿지 않는 쪽에서 오래 기다리지 않는다. 그 시간만큼 화면이 비어 있다.
         #expect(arguments.contains("ConnectTimeout=4"))
-        #expect(arguments.contains("deploy@100.64.0.9"))
+        #expect(arguments.contains("deploy@100.64.0.20"))
         // 앱은 암호를 물을 창이 없다. 물으며 멈추는 대신 즉시 실패해야 한다.
         #expect(arguments.contains("BatchMode=yes"))
         // 강제 종료 뒤 남은 ssh를 다음 실행이 찾아 죽이기 위한 표식.
         #expect(arguments.last?.contains(PrinterLink.marker) == true)
 
-        let homeOnly = HomeServer(host: "192.168.1.50", user: "deploy")
+        let homeOnly = HomeServer(host: "192.168.0.20", user: "deploy")
         let single = PrinterLink.arguments(
-            server: homeOnly, host: "192.168.1.50", key: HomeServerKey(), command: "lpstat -p"
+            server: homeOnly, host: "192.168.0.20", key: HomeServerKey(), command: "lpstat -p"
         )
         #expect(single.contains("ConnectTimeout=8"))
     }

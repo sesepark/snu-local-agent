@@ -26,6 +26,8 @@ enum PrintComposition {
         let isTemporary: Bool
         /// 쪽 범위와 모아찍기를 여기서 적용했는가. 서버로 보낼 때 그것을 빼기 위한 표.
         let appliedLocally: Bool
+        var referencesSummary = ""
+        var contentPages = 0
     }
 
     /// `1-4,8,11-`을 0부터 세는 쪽 번호로 편다. 문서 밖의 번호는 조용히 빠진다.
@@ -118,19 +120,29 @@ enum PrintComposition {
     }
 
     static func compose(_ source: URL, options: PrintOptions) throws -> Composed {
+        guard PrintOptions.isValidRange(options.pageRange) else {
+            throw AgentError.processFailed("쪽 범위를 1-4, 8처럼 입력해 주세요.")
+        }
         guard let document = CGPDFDocument(source as CFURL), document.numberOfPages > 0 else {
             throw AgentError.processFailed("PDF를 열지 못했습니다: \(source.lastPathComponent)")
         }
         let count = document.numberOfPages
-        let pages = selectedPages(count: count, range: options.pageRange)
+        let referencePlan = options.excludeReferences ? ReferencePlanCache.shared.plan(for: source) : PrintReferences.Plan()
+        // A newer setting may already have replaced this one (typing a page range
+        // starts one composition per keystroke); stop before writing anything.
+        try Task.checkCancellation()
+        let pages = selectedPages(count: count, range: options.pageRange).filter { !referencePlan.omittedPages.contains($0) }
+        let referencesSummary = options.excludeReferences ? referencePlan.summary : "전체 내용 포함 · 참고문헌·부록 포함"
         guard !pages.isEmpty else {
-            throw AgentError.processFailed("고른 쪽 범위에 해당하는 쪽이 없습니다 (문서는 \(count)쪽입니다).")
+            throw AgentError.processFailed(referencePlan.changed
+                ? "자동 제외 후 선택 범위에 출력할 쪽이 없습니다. 범위를 바꾸거나 논문 뒷부분·참고문헌 제외를 해제하세요."
+                : "고른 쪽 범위에 해당하는 쪽이 없습니다 (문서는 \(count)쪽입니다).")
         }
         let numberUp = max(1, options.numberUp)
         // 바꿀 것이 없으면 만들지 않는다. 멀쩡한 PDF를 다시 굽는 것은 시간과 용량만 쓰고,
         // 원본이 지닌 것(글꼴·책갈피·주석)을 잃을 위험만 더한다.
-        if numberUp == 1, pages.count == count, options.rotation == .none {
-            return Composed(url: source, sheets: count, isTemporary: false, appliedLocally: false)
+        if numberUp == 1, pages == Array(0..<count), options.rotation == .none, !referencePlan.changed {
+            return Composed(url: source, sheets: count, isTemporary: false, appliedLocally: false, referencesSummary: referencesSummary, contentPages: pages.count)
         }
 
         let paper = PaperGeometry.size(for: options.paper)
@@ -159,6 +171,11 @@ enum PrintComposition {
 
         var sheets = 0
         for start in stride(from: 0, to: pages.count, by: numberUp) {
+            if Task.isCancelled {
+                context.closePDF()
+                try? FileManager.default.removeItem(at: destination)
+                throw CancellationError()
+            }
             context.beginPDFPage(nil)
             for slot in 0..<numberUp {
                 let index = start + slot
@@ -174,6 +191,7 @@ enum PrintComposition {
                 context.saveGState()
                 context.clip(to: cell)
                 context.concatenate(transform(for: page, into: cell, rotation: options.rotation.rawValue))
+                PrintReferences.clip(referencePlan.masks[pages[index]] ?? [], pageBox: page.getBoxRect(.cropBox), in: context)
                 context.drawPDFPage(page)
                 context.restoreGState()
             }
@@ -181,7 +199,53 @@ enum PrintComposition {
             sheets += 1
         }
         context.closePDF()
-        return Composed(url: destination, sheets: sheets, isTemporary: true, appliedLocally: true)
+        return Composed(url: destination, sheets: sheets, isTemporary: true, appliedLocally: true, referencesSummary: referencesSummary, contentPages: pages.count)
+    }
+}
+
+/// `PrintReferences.detect`의 답을 파일마다 한 번만 구한다.
+///
+/// 그 판정은 모든 쪽의 글자와 위치를 읽는 일이라 큰 논문에서는 몇 초가 걸린다. 쪽 범위를
+/// 한 글자 고칠 때마다 미리보기를 다시 만드는데, 같은 파일에 같은 답을 매번 다시 구할 이유가
+/// 없다. 같은 파일을 동시에 묻는 두 번째 호출은 첫 번째가 끝나기를 기다려 그 답을 쓴다.
+final class ReferencePlanCache: @unchecked Sendable {
+    static let shared = ReferencePlanCache()
+
+    private struct Key: Hashable {
+        let path: String
+        let modified: Date?
+        let size: Int?
+    }
+
+    private let condition = NSCondition()
+    private var plans: [Key: PrintReferences.Plan] = [:]
+    private var order: [Key] = []
+    private var inFlight: Set<Key> = []
+    private let capacity = 16
+
+    func plan(for url: URL) -> PrintReferences.Plan {
+        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let key = Key(path: url.standardizedFileURL.path, modified: values?.contentModificationDate, size: values?.fileSize)
+        condition.lock()
+        while inFlight.contains(key) { condition.wait() }
+        if let plan = plans[key] {
+            condition.unlock()
+            return plan
+        }
+        inFlight.insert(key)
+        condition.unlock()
+
+        let plan = PrintReferences.detect(url)
+
+        condition.lock()
+        inFlight.remove(key)
+        plans[key] = plan
+        order.removeAll { $0 == key }
+        order.append(key)
+        if order.count > capacity { plans.removeValue(forKey: order.removeFirst()) }
+        condition.broadcast()
+        condition.unlock()
+        return plan
     }
 }
 

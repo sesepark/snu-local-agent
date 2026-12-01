@@ -27,7 +27,7 @@ struct BriefingCalendarView: View {
     private var model: BriefingArchiveModel { controller.briefingArchive }
 
     /// 화면을 눌러 보지 않고도 펼친 모양을 확인할 수 있게 하는 점검용 인자.
-    /// `--soarm-preview`·`--music-query`와 같은 자리의 것이다 — 눌러야만 볼 수 있는
+    /// `--section`·`--settings`와 같은 자리의 것이다 — 눌러야만 볼 수 있는
     /// 상태는 그 길이 없으면 화면 캡처로 확인할 수가 없다.
     private static let expandsOnLaunch = CommandLine.arguments.contains("--calendar-expand")
     private static var calendar: Calendar { KoreanDeadline.calendar }
@@ -55,14 +55,18 @@ struct BriefingCalendarView: View {
         // 왜 그렇게 길어져 있는지 알 수 없다.
         .onChange(of: selectedDay) { _, _ in expanded.removeAll(); wholeBody.removeAll() }
         .onAppear {
-            model.reload()
             // 오늘로 돌아온다. 며칠 만에 다시 열었을 때 지난달을 펼쳐 두는 것은
             // 이 화면이 답해야 하는 질문("이번 주에 뭐가 있지")과 정반대다.
             let today = Self.calendar.startOfDay(for: Date())
             selectedDay = today
             month = today
+        }
+        // 다시 읽기는 메인 스레드 밖에서 한다. `state.json`은 몇 MB라, 탭을 열 때마다
+        // 화면이 그 해석을 기다리며 멈췄다.
+        .task {
+            await model.reloadInBackground()
             if Self.expandsOnLaunch {
-                expanded = Set((byDay[today] ?? []).map(\.id))
+                expanded = Set((byDay[Self.calendar.startOfDay(for: Date())] ?? []).map(\.id))
             }
         }
         .toolbar { toolbar }
@@ -282,14 +286,14 @@ struct BriefingCalendarView: View {
         if item.isDone { return .secondary }
         if item.entry.bucket == .other { return Color.secondary.opacity(0.6) }
         if item.isLate() { return .orange }
-        if item.kind == .classEvent { return .snuBlueLabel }
+        if item.kind == .classEvent || item.kind == .appointment { return .snuBlueLabel }
         return item.kind == .scheduled ? .secondary : .snuBlueLabel
     }
 
     // MARK: - 고른 날
 
     private var dayList: some View {
-        GroupBox(dayListTitle) {
+        OverviewSection(dayListTitle) {
             VStack(alignment: .leading, spacing: Spacing.m) {
                 let items = byDay[selectedDay] ?? []
                 if items.isEmpty {
@@ -497,7 +501,7 @@ struct BriefingCalendarView: View {
     private var undated: some View {
         let entries = model.undatedDeadlineEntries()
         if !entries.isEmpty {
-            GroupBox {
+            OverviewSection {
                 VStack(alignment: .leading, spacing: Spacing.s) {
                     Button {
                         showsUndated.toggle()

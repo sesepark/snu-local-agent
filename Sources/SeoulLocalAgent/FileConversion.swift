@@ -113,6 +113,10 @@ enum ConversionTarget: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Whether 화질 does anything for this target. PNG and TIFF are lossless,
+    /// and a photo made into a PDF page keeps its pixels as they are.
+    var usesQuality: Bool { [.jpeg, .heic, .webp].contains(self) }
+
     static let documentInputs: Set<String> = [
         "pdf", "docx", "doc", "pptx", "ppt", "xlsx", "xls",
         "odt", "odp", "ods", "rtf", "hwp", "hwpx", "txt", "md", "csv",
@@ -158,7 +162,9 @@ enum ConversionTarget: String, CaseIterable, Identifiable, Sendable {
              .gif where MediaImporter.ffmpegPath == nil:
             "이 변환에는 `brew install ffmpeg`가 필요합니다."
         case .officeToPDF where FileConverter.sofficePath == nil:
-            "지금 이 Mac에는 LibreOffice가 없어 DOCX·PPTX·XLSX는 넣어도 바뀌지 않습니다: `brew install --cask libreoffice`."
+            PowerPointPDFExport.installed
+                ? "PPTX는 PowerPoint로 변환합니다. DOCX·XLSX에는 LibreOffice가 필요합니다: `brew install --cask libreoffice`."
+                : "지금 이 Mac에는 LibreOffice가 없어 DOCX·PPTX·XLSX는 넣어도 바뀌지 않습니다: `brew install --cask libreoffice`."
         default:
             nil
         }
@@ -167,6 +173,7 @@ enum ConversionTarget: String, CaseIterable, Identifiable, Sendable {
     /// The blocking version: what this one file cannot do without.
     func missingDependency(for source: URL) -> String? {
         if self == .officeToPDF, HangulDocument.isHangul(source) { return nil }
+        if self == .officeToPDF, source.pathExtension.lowercased() == "pptx", PowerPointPDFExport.installed { return nil }
         return missingDependency
     }
 
@@ -175,9 +182,9 @@ enum ConversionTarget: String, CaseIterable, Identifiable, Sendable {
         case .imageToPDF: "고른 사진을 한 장씩 PDF로 만듭니다. 여러 장을 한 PDF로 묶으려면 PDF 편집에서 합치세요."
         case .extractAudio: "영상에서 소리만 꺼내 M4A로 저장합니다. ffmpeg 없이 동작합니다."
         case .gif: "12fps · 긴 변 640px으로 줄여 만듭니다. 긴 영상은 GIF로 만들면 용량이 오히려 커집니다."
-        case .officeToPDF: FileConverter.hasHangulFilter
+        case .officeToPDF: "PPTX는 설치된 PowerPoint로 내보내 줄 간격과 텍스트 상자 배치를 보존합니다. PowerPoint가 없으면 LibreOffice를 사용하며 배치가 달라질 수 있습니다. " + (FileConverter.hasHangulFilter
             ? "LibreOffice가 그대로 열어 PDF로 인쇄합니다. 한글 문서도 H2Orestart 필터로 서식째 읽습니다."
-            : "DOCX·PPTX·XLSX는 LibreOffice가 그대로 열어 PDF로 인쇄합니다. HWP·HWPX는 아무것도 설치하지 않아도 앱이 직접 읽지만, 다시 조판하므로 쪽 나눔과 서식이 원본과 달라집니다 — 서식 그대로가 필요하면 `scripts/setup-hwp.sh`를 실행하세요."
+            : "DOCX·XLSX는 LibreOffice로 변환합니다. HWP·HWPX는 앱이 직접 읽지만, 다시 조판하므로 쪽 나눔과 서식이 원본과 달라집니다.")
         case .pdfToImages: "쪽마다 PNG를 만들어 폴더 하나로 돌려줍니다. 150dpi입니다."
         case .pdfToText: "PDF·HWP·HWPX에 들어 있는 글자를 그대로 꺼냅니다. 표는 칸을 탭으로 나눕니다. 스캔본은 글자가 없으므로 문서 인식을 쓰세요."
         case .flac: "무손실 압축입니다. WAV의 절반쯤 되는 용량으로 원음을 그대로 담습니다."
@@ -195,12 +202,17 @@ struct ConversionRequest: Sendable {
 
 struct FileConverter: BatchToolWorker {
     let request: ConversionRequest
-    var historySettings: String { "\(request.target.title) · 화질 \(Int(request.quality * 100))%" }
+    var historySettings: String {
+        request.target.usesQuality
+            ? "\(request.target.title) · 화질 \(Int(request.quality * 100))%"
+            : request.target.title
+    }
 
     var accepts: Set<String> { request.target.accepts }
 
-    /// LibreOffice keeps one user profile and refuses to run twice against it,
-    /// and there is only one hardware video encoder. Everything else scales.
+    /// LibreOffice runs one document at a time against the app's profile
+    /// (`LibreOfficeQueue`), and there is only one hardware video encoder.
+    /// Everything else scales.
     var concurrency: Int {
         switch request.target {
         case .officeToPDF, .mp4, .mov, .gif: 1
@@ -256,11 +268,18 @@ struct FileConverter: BatchToolWorker {
     }
 
     /// The uncached walk. `hasHangulFilter` is the one to call.
+    ///
+    /// Only places a conversion actually loads extensions from: the app's own
+    /// profile (`officeProfileURL`, where `scripts/setup-hwp.sh` installs it)
+    /// and LibreOffice's bundled and shared folders. A copy in the user's own
+    /// LibreOffice profile is invisible to the conversion, and counting it used
+    /// to promise 원본 서식 while every 한글 문서 quietly fell back.
     static var hangulFilterInstalled: Bool {
         let roots = [
-            NSString(string: "~/Library/Application Support/LibreOffice/4/user/uno_packages/cache/uno_packages").expandingTildeInPath,
+            officeProfileURL.appending(path: "user/uno_packages").path,
             "/Applications/LibreOffice.app/Contents/Resources/extensions",
             "/Applications/LibreOffice.app/Contents/share/extensions",
+            "/Applications/LibreOffice.app/Contents/share/uno_packages",
         ]
         for root in roots {
             guard let walker = FileManager.default.enumerator(
@@ -332,7 +351,12 @@ struct FileConverter: BatchToolWorker {
         var note: String?
 
         switch request.target {
-        case .jpeg, .png, .heic, .tiff, .webp:
+        case .webp:
+            // ImageIO decodes (HEIC included, rotation applied) and cwebp only
+            // encodes: handed a HEIC directly, cwebp failed every time.
+            let size = try await ImageCompressor.writeWebP(source, to: destination, quality: request.quality)
+            detail = "\(size.width)×\(size.height) · WebP"
+        case .jpeg, .png, .heic, .tiff:
             detail = try Self.convertImage(source, to: destination, target: request.target, quality: request.quality)
         case .imageToPDF:
             detail = try Self.imageToPDF(source, to: destination)
@@ -403,24 +427,9 @@ struct FileConverter: BatchToolWorker {
         guard let size = UpscaleWorker.pixelSize(of: source) else {
             throw AgentError.processFailed("사진을 읽지 못했습니다: \(source.lastPathComponent)")
         }
-        if target == .webp {
-            guard let cwebp = ImageOutputFormat.cwebpPath else {
-                throw AgentError.processFailed("WebP로 저장하려면 `brew install webp`가 필요합니다.")
-            }
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: cwebp)
-            process.arguments = ["-quiet", "-q", "\(Int(quality * 100))", source.path, "-o", destination.path]
-            process.environment = ProcessRunner.childEnvironment()
-            try process.run()
-            ActiveProcessRegistry.shared.add(process)
-            process.waitUntilExit()
-            ActiveProcessRegistry.shared.remove(process)
-            guard process.terminationStatus == 0 else {
-                throw AgentError.processFailed("WebP로 바꾸지 못했습니다: \(source.lastPathComponent)")
-            }
-            return "\(size.width)×\(size.height) · WebP"
+        guard target != .webp else {
+            throw AgentError.processFailed("WebP는 이 경로로 만들지 않습니다.")
         }
-
         guard let imageSource = CGImageSourceCreateWithURL(source as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
         else { throw AgentError.processFailed("사진을 읽지 못했습니다: \(source.lastPathComponent)") }
@@ -447,7 +456,14 @@ struct FileConverter: BatchToolWorker {
 
     static func imageToPDF(_ source: URL, to destination: URL) throws -> String {
         guard let imageSource = CGImageSourceCreateWithURL(source as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
+              let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              let image = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(width, height)
+              ] as CFDictionary)
         else { throw AgentError.processFailed("사진을 읽지 못했습니다: \(source.lastPathComponent)") }
         try ScanCorrectionWorker.write(image, to: destination, format: .pdf)
         return "\(image.width)×\(image.height) · 1쪽"
@@ -551,12 +567,22 @@ struct FileConverter: BatchToolWorker {
     static func documentToPDF(
         _ source: URL, to destination: URL, progress: @escaping @Sendable (Double) -> Void
     ) async throws -> (detail: String, note: String?) {
+        if source.pathExtension.lowercased() == "pptx", PowerPointPDFExport.installed {
+            progress(0.2)
+            let detail = try await PowerPointPDFExport.shared.export(source, to: destination)
+            progress(0.95)
+            return (detail, nil)
+        }
         guard HangulDocument.isHangul(source) else {
-            return (try await officeToPDF(source, to: destination, progress: progress), nil)
+            let presentation = ["ppt", "pptx", "odp"].contains(source.pathExtension.lowercased())
+            return (try await officeToPDF(source, to: destination, progress: progress),
+                    presentation ? "LibreOffice로 변환했습니다. 원본과 줄 간격·텍스트 상자 배치가 다를 수 있습니다." : nil)
         }
         if hasHangulFilter {
             do {
                 return (try await officeToPDF(source, to: destination, progress: progress), nil)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 try? FileManager.default.removeItem(at: destination)
             }
@@ -564,7 +590,7 @@ struct FileConverter: BatchToolWorker {
         let (detail, images) = try hangulToPDF(source, to: destination, progress: progress)
         var note = "앱이 직접 읽어 다시 조판했습니다. 쪽 나눔과 서식은 원본과 다릅니다."
         if images > 0 { note += " 그림 \(images)장을 함께 넣었습니다." }
-        if !hasHangulFilter { note += " 원본 서식 그대로 필요하면 `scripts/setup-hwp.sh`를 실행하세요." }
+        if !hasHangulFilter { note += " 원본 서식 그대로 필요하면 `\(ProjectRoot.setupCommand("setup-hwp.sh"))`를 실행하세요." }
         return (detail, note)
     }
 
@@ -585,40 +611,132 @@ struct FileConverter: BatchToolWorker {
 
     /// LibreOffice writes `<stem>.pdf` into an output directory of its own
     /// choosing, so the conversion runs in a scratch folder and the result is
-    /// moved into place afterwards.
+    /// validated before being atomically written into place afterwards.
+    ///
+    /// Runs go one at a time through `LibreOfficeQueue` against the profile the
+    /// app owns (`officeProfileDirectory`). That profile is where
+    /// `scripts/setup-hwp.sh` installs H2Orestart, so the filter is actually
+    /// loaded, and a profile that already exists saves LibreOffice its
+    /// first-start setup on every file.
     static func officeToPDF(_ source: URL, to destination: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
         guard let soffice = sofficePath else {
             throw AgentError.processFailed("문서를 PDF로 바꾸려면 LibreOffice가 필요합니다. `brew install --cask libreoffice` 후 다시 시도해 주세요.")
         }
-        let scratch = try ToolWorkspace.directory("Convert").appending(path: "office-\(UUID().uuidString.prefix(6))")
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: scratch) }
+        let presentation = try OfficePresentationGeometry.read(source)
         progress(0.2)
-
-        // A private user profile per run: LibreOffice refuses to start a second
-        // time against a profile that is already open, which is exactly what a
-        // batch would do.
-        let profile = scratch.appending(path: "profile")
-        let fontEnvironment = try officeFontEnvironment(in: scratch, soffice: soffice)
-        let output = try await ProcessRunner().run(soffice, [
-            "--headless", "--norestore", "--invisible",
-            Self.officeProfileArgument(profile),
-            "--convert-to", "pdf", "--outdir", scratch.path, source.path,
-        ], environment: fontEnvironment, expectsStandardOutput: false)
-
-        let stem = source.deletingPathExtension().lastPathComponent
-        let produced = scratch.appending(path: "\(stem).pdf")
-        guard FileManager.default.fileExists(atPath: produced.path) else {
-            let diagnostic = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw AgentError.processFailed("LibreOffice가 이 문서를 PDF로 바꾸지 못했습니다: \(source.lastPathComponent)" + (diagnostic.isEmpty ? "" : "\n\(diagnostic.prefix(1500))"))
+        let pages = try await LibreOfficeQueue.shared.run {
+            try await convertWithLibreOffice(source, to: destination, soffice: soffice, presentation: presentation)
         }
-        guard let pdf = PDFDocument(url: produced), pdf.pageCount > 0 else {
-            throw AgentError.processFailed("변환 결과가 올바른 PDF가 아닙니다: \(source.lastPathComponent)")
-        }
-        let pages = pdf.pageCount
-        try? FileManager.default.removeItem(at: destination)
-        try FileManager.default.moveItem(at: produced, to: destination)
+        progress(0.95)
         return "\(pages)쪽"
+    }
+
+    /// One conversion, with one retry on a fresh, throwaway profile.
+    ///
+    /// LibreOffice sometimes aborts with `libc++abi: terminating due to uncaught
+    /// exception …` — at times after the PDF is already written — so a non-zero
+    /// exit is not taken as the answer until the output has been looked at. A
+    /// result that fails validation (wrong slide count or size) is a real
+    /// answer and is not retried.
+    private static func convertWithLibreOffice(
+        _ source: URL, to destination: URL, soffice: String, presentation: OfficePresentationGeometry?
+    ) async throws -> Int {
+        let fm = FileManager.default
+        let scratchRoot = officeScratchRoot
+        try fm.createDirectory(at: scratchRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let stem = source.deletingPathExtension().lastPathComponent
+        var diagnostic = ""
+        // A 한글 문서 needs H2Orestart, which only the app's profile has; a
+        // fresh profile cannot read it, and `documentToPDF` falls back anyway.
+        let attempts = HangulDocument.isHangul(source) ? 1 : 2
+        var tried = 0
+        for attempt in 0 ..< attempts {
+            tried += 1
+            try Task.checkCancellation()
+            // Its own folder under a root that holds nothing else, created
+            // fresh (an existing one is an error, never adopted and deleted).
+            let scratch = scratchRoot.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: scratch) }
+            // The second try starts from nothing: a profile left half-written by
+            // a crash is the usual reason the first one failed.
+            let profile = attempt == 0 ? try officeProfileDirectory() : scratch.appending(path: "profile")
+            let fontEnvironment = try officeFontEnvironment(in: scratch, soffice: soffice)
+            let started = Date()
+            do {
+                let output = try await ProcessRunner().run(soffice, [
+                    "--headless", "--norestore", "--invisible",
+                    Self.officeProfileArgument(profile),
+                    "--convert-to", OfficePDFExport.filter(for: source), "--outdir", scratch.path, source.path,
+                ], environment: fontEnvironment, expectsStandardOutput: false, timeout: 300)
+                diagnostic = String(decoding: output, as: UTF8.self)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                diagnostic = (error as? AgentError)?.errorDescription ?? error.localizedDescription
+            }
+            diagnostic = diagnostic.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let produced = scratch.appending(path: "\(stem).pdf")
+            if fm.fileExists(atPath: produced.path), let pdf = PDFDocument(url: produced), pdf.pageCount > 0 {
+                try presentation?.validate(pdf)
+                let pages = pdf.pageCount
+                try Task.checkCancellation()
+                // Validation and a failed final write must never destroy an earlier PDF.
+                try Data(contentsOf: produced, options: .mappedIfSafe).write(to: destination, options: .atomic)
+                return pages
+            }
+            // Five minutes already spent: a second five would only double the wait.
+            if Date().timeIntervalSince(started) > 240 { break }
+        }
+        let crashed = diagnostic.contains("uncaught exception") || diagnostic.contains("terminating")
+        let headline = crashed
+            ? "LibreOffice가 변환 도중 비정상 종료했습니다: \(source.lastPathComponent)"
+            : "LibreOffice가 이 문서를 PDF로 바꾸지 못했습니다: \(source.lastPathComponent)"
+        let advice = (tried > 1 ? "새 설정으로 한 번 더 시도했지만 같았습니다. " : "")
+            + "문서를 LibreOffice에서 직접 열어 손상되지 않았는지 확인해 주세요."
+        throw AgentError.processFailed(headline + "\n" + advice
+            + (diagnostic.isEmpty ? "" : "\n\(diagnostic.prefix(1500))"))
+    }
+
+    /// The LibreOffice user profile this app owns and every conversion uses.
+    ///
+    /// Not the user's own `~/Library/Application Support/LibreOffice` profile:
+    /// a LibreOffice window open on that one would swallow the conversion. Also
+    /// where `scripts/setup-hwp.sh` installs H2Orestart — keep the two in step.
+    static var officeProfileURL: URL {
+        // No trailing slash: this becomes the `-env:UserInstallation` URL.
+        officeRoot.appending(path: "profile", directoryHint: .notDirectory)
+    }
+
+    /// Scratch folders for conversions in flight. A root of their own, so
+    /// sweeping it can never reach a 형식 변환 result.
+    static var officeScratchRoot: URL {
+        officeRoot.appending(path: "scratch", directoryHint: .isDirectory)
+    }
+
+    /// Where the profile and the scratch folders live.
+    ///
+    /// `SEOUL_OFFICE_ROOT` moves both. Under the test runner they go to a
+    /// folder of that process alone, so a test never shares a profile, a lock
+    /// or a sweep with the app the user has open.
+    static var officeRoot: URL {
+        if let override = ProcessInfo.processInfo.environment["SEOUL_OFFICE_ROOT"], !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true)
+        }
+        if NSClassFromString("XCTestCase") != nil {
+            return FileManager.default.temporaryDirectory.appending(
+                path: "SeoulLocalAgent-OfficeTests-\(ProcessInfo.processInfo.processIdentifier)", directoryHint: .isDirectory)
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appending(path: "SeoulLocalAgent/LibreOffice", directoryHint: .isDirectory)
+    }
+
+    static func officeProfileDirectory() throws -> URL {
+        let profile = officeProfileURL
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return profile
     }
 
     static func officeProfileArgument(_ profile: URL) -> String {
@@ -641,6 +759,7 @@ struct FileConverter: BatchToolWorker {
             "/System/Library/AssetsV2/com_apple_MobileAsset_Font8",
             "/Applications/Microsoft PowerPoint.app/Contents/Resources/DFonts",
             "/Applications/Microsoft Word.app/Contents/Resources/DFonts",
+            "/Applications/Microsoft Excel.app/Contents/Resources/DFonts",
             resources.path,
         ].filter { fm.fileExists(atPath: $0) }
         let cache = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -659,6 +778,7 @@ struct FileConverter: BatchToolWorker {
         <fontconfig>
         \(directories.map { "<dir>\(xml($0))</dir>" }.joined(separator: "\n"))
         <include ignore_missing="yes">\(xml(aliases.path))</include>
+        \(OfficePDFExport.koreanFontAliases)
         <cachedir>\(xml(cache.path))</cachedir>
         </fontconfig>
         """
@@ -699,20 +819,9 @@ struct FileConverter: BatchToolWorker {
         var written = 0
         for index in 0 ..< document.pageCount {
             try Task.checkCancellation()
-            guard let page = document.page(at: index) else { continue }
-            let bounds = page.bounds(for: .mediaBox)
-            let width = max(1, Int(bounds.width * scale))
-            let height = max(1, Int(bounds.height * scale))
-            guard let context = CGContext(
-                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-            ) else { continue }
-            context.setFillColor(CGColor(gray: 1, alpha: 1))
-            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            context.scaleBy(x: scale, y: scale)
-            context.translateBy(x: -bounds.minX, y: -bounds.minY)
-            page.draw(with: .mediaBox, to: context)
-            guard let image = context.makeImage() else { continue }
+            // Rotated pages render upright at their displayed size; see `PDFPageRenderer`.
+            guard let page = document.page(at: index),
+                  let image = PDFPageRenderer.render(page, scale: scale) else { continue }
             let target = destination.appending(path: String(format: "%03d.png", index + 1))
             try UpscaleWorker.write(image, to: target, format: .png)
             written += 1
@@ -720,5 +829,67 @@ struct FileConverter: BatchToolWorker {
         }
         guard written > 0 else { throw AgentError.processFailed("쪽을 그리지 못했습니다.") }
         return "\(written)개 PNG"
+    }
+}
+
+// MARK: - LibreOffice 줄 세우기
+
+/// One LibreOffice at a time, across 형식 변환 and 프린트.
+///
+/// Every run shares the app's profile, and a second `soffice` started against
+/// a profile in use does not convert anything: it hands the request to the
+/// first instance and exits. An actor alone would let another run in while the
+/// first awaits the process, hence the chained tail, as in `PowerPointPDFExport`.
+actor LibreOfficeQueue {
+    static let shared = LibreOfficeQueue()
+    private var tail: Task<Void, Never>?
+    private var sweptLeftovers = false
+
+    func run<Value: Sendable>(_ work: @escaping @Sendable () async throws -> Value) async throws -> Value {
+        let previous = tail
+        let sweep = !sweptLeftovers
+        sweptLeftovers = true
+        let task = Task {
+            await previous?.value
+            try Task.checkCancellation()
+            if sweep { Self.removeLeftovers() }
+            await Self.clearStaleLock()
+            return try await work()
+        }
+        tail = Task { _ = try? await task.value }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    /// Scratch folders of runs the app did not live to clean up. Only from
+    /// the scratch root, and only ones an hour old: a run in another copy of
+    /// the app is never that old (two tries of five minutes at most).
+    private static func removeLeftovers() {
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: FileConverter.officeScratchRoot, includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-3600)
+        for child in children {
+            guard let modified = try? child.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                  modified < cutoff else { continue }
+            try? fm.removeItem(at: child)
+        }
+    }
+
+    /// A lock left by a killed run makes the next one stall. It is removed
+    /// only when no `soffice` anywhere is running on this profile — this queue
+    /// rules out our own, `ps` rules out everyone else's.
+    private static func clearStaleLock() async {
+        let profile = FileConverter.officeProfileURL
+        let lock = profile.appending(path: ".lock")
+        guard FileManager.default.fileExists(atPath: lock.path) else { return }
+        guard let listing = try? await ProcessRunner().run("/bin/ps", ["-axww", "-o", "command="]) else { return }
+        let commands = String(decoding: listing, as: UTF8.self)
+        guard !commands.contains(FileConverter.officeProfileArgument(profile)) else { return }
+        try? FileManager.default.removeItem(at: lock)
     }
 }
